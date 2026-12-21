@@ -1,0 +1,33 @@
+# =============================================================================
+# Environment Variables untuk Vercel (Project > Settings > Environment Variables)
+# Isi nama dan nilainya di dashboard Vercel. JANGAN unggah file berisi nilai asli.
+# =============================================================================
+
+# --- Wajib diisi -------------------------------------------------------------
+APP_NAME="Kopi Hari Ini POS"
+# Buat dengan: php artisan key:generate --show
+APP_KEY=
+# Alamat aplikasi di Vercel (ganti setelah tahu domainnya)
+APP_URL=https://nama-proyek.vercel.app
+
+DB_CONNECTION=mysql
+# Host, port, nama database, user & password dari penyedia MySQL Anda
+# (TiDB Cloud memakai port 4000; MySQL biasa 3306)
+DB_HOST=
+DB_PORT=3306
+DB_DATABASE=kopihariini_pos
+DB_USERNAME=
+DB_PASSWORD=
+
+# --- Sudah diset di Dockerfile.vercel; isi hanya bila ingin mengubah -----------
+# APP_ENV=production
+# APP_DEBUG=false
+# APP_TIMEZONE=Asia/Jakarta
+# DB_TIMEZONE=+07:00
+# Sertifikat untuk koneksi MySQL ber-SSL. Bila MySQL Anda TIDAK memakai SSL,
+# tambahkan variabel ini dengan nilai kosong.
+# MYSQL_ATTR_SSL_CA=/etc/ssl/certs/ca-certificates.crt
+# LOG_CHANNEL=stderr
+# SESSION_DRIVER=cookie
+# CACHE_STORE=database
+# QUEUE_CONNECTION=sync

@@ -9,6 +9,9 @@ class TransactionItem extends Model
     protected $fillable = [
         'transaction_id',
         'product_id',
+        'item_type',
+        'parent_item_id',
+        'recipe_version_id',
         'product_name',
         'qty',
         'unit_price',
@@ -27,6 +30,8 @@ class TransactionItem extends Model
             'line_total' => 'integer',
             'line_cogs'  => 'integer',
             'line_profit'=> 'integer',
+            'parent_item_id'    => 'integer',
+            'recipe_version_id' => 'integer',
         ];
     }
 

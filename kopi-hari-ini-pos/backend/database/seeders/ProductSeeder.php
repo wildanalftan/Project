@@ -154,6 +154,12 @@ class ProductSeeder extends Seeder
             ['sku' => 'KHI-0643', 'name' => 'Kue Lapis',           'cat' => $makanan->id,   'sell' => 16000, 'cost' => 8500,  'stock' => 14, 'threshold' => 10],
             ['sku' => 'KHI-0644', 'name' => 'Bubur Ayam',          'cat' => $makanan->id,   'sell' => 22000, 'cost' => 12000, 'stock' => 20, 'threshold' => 10],
             ['sku' => 'KHI-0645', 'name' => 'Nasi Goreng Spesial', 'cat' => $makanan->id,   'sell' => 35000, 'cost' => 20000, 'stock' => 16, 'threshold' => 10],
+            // 5 SKU tambahan agar total tepat 48 SKU (39 aman, 6 menipis, 3 habis)
+            ['sku' => 'KHI-0418', 'name' => 'Kopi Susu Caramel',   'cat' => $kopiSusu->id,  'sell' => 25000, 'cost' => 12500, 'stock' => 34, 'threshold' => 10],
+            ['sku' => 'KHI-0306', 'name' => 'Piccolo',             'cat' => $espresso->id,  'sell' => 23000, 'cost' => 11500, 'stock' => 26, 'threshold' => 10],
+            ['sku' => 'KHI-0307', 'name' => 'Affogato',            'cat' => $espresso->id,  'sell' => 29000, 'cost' => 15000, 'stock' => 19, 'threshold' => 10],
+            ['sku' => 'KHI-0513', 'name' => 'Peach Tea',           'cat' => $nonKopi->id,   'sell' => 20000, 'cost' => 9200,  'stock' => 31, 'threshold' => 10],
+            ['sku' => 'KHI-0646', 'name' => 'Butter Croissant',    'cat' => $makanan->id,   'sell' => 17000, 'cost' => 8800,  'stock' => 24, 'threshold' => 10],
         ];
 
         // Insert mandatory products

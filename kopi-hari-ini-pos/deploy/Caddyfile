@@ -1,0 +1,18 @@
+# Caddy + FrankenPHP untuk Vercel. Vercel menangani HTTPS, jadi di sini HTTP biasa.
+{
+	frankenphp
+	admin off
+	auto_https off
+}
+
+:{$PORT:80} {
+	root * /app/public
+	encode zstd gzip
+
+	# Aset hasil build Vite memakai hash di nama file → aman di-cache 1 tahun
+	@assets path /assets/*
+	header @assets Cache-Control "public, max-age=31536000, immutable"
+
+	# Semua path selain file statis diteruskan ke Laravel (API + fallback SPA)
+	php_server
+}

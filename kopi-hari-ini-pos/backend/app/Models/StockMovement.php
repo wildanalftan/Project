@@ -28,8 +28,8 @@ class StockMovement extends Model
             'qty_before'  => 'float',
             'qty_change'  => 'float',
             'qty_after'   => 'float',
-            'cost_before' => 'integer',
-            'cost_after'  => 'integer',
+            'cost_before' => 'float',
+            'cost_after'  => 'float',
             'occurred_at' => 'datetime',
         ];
     }

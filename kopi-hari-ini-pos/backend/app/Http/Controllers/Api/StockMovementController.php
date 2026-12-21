@@ -15,7 +15,7 @@ class StockMovementController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
-        $query = StockMovement::with(['product', 'user'])->orderByDesc('occurred_at');
+        $query = StockMovement::with(['product', 'user'])->orderByDesc('occurred_at')->orderByDesc('id');
 
         if ($type = $request->query('type')) {
             $query->where('type', $type);
@@ -47,7 +47,7 @@ class StockMovementController extends Controller
      */
     public function export(Request $request)
     {
-        $query = StockMovement::with(['product', 'user'])->orderByDesc('occurred_at');
+        $query = StockMovement::with(['product', 'user'])->orderByDesc('occurred_at')->orderByDesc('id');
 
         if ($type = $request->query('type')) {
             $query->where('type', $type);

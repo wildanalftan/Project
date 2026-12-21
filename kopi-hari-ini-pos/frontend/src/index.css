@@ -32,6 +32,29 @@
   .tabular {
     font-variant-numeric: tabular-nums;
   }
+
+  button:not(:disabled),
+  a[href],
+  select:not(:disabled),
+  summary,
+  label[for],
+  input[type="checkbox"]:not(:disabled),
+  input[type="radio"]:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  select:disabled,
+  input:disabled,
+  [aria-disabled="true"] {
+    cursor: not-allowed;
+  }
+
+  :focus-visible {
+    outline: 2px solid #9C4A21;
+    outline-offset: 2px;
+  }
 }
 
 /* ============================================================
@@ -149,7 +172,7 @@
   }
 
   .badge-aman     { @apply badge bg-laba-10 text-laba; }
-  .badge-menipis  { @apply badge bg-perhatian-10 text-perhatian; }
+  .badge-menipis  { @apply badge bg-perhatian-10 text-[#7A5304]; }
   .badge-habis    { @apply badge bg-kritis-10 text-kritis; }
   .badge-offline  { @apply badge bg-offline-10 text-offline; }
   .badge-draft    { @apply badge bg-line text-ink-70; }
@@ -194,12 +217,12 @@
 
   /* --- Sidebar --- */
   .sidebar {
-    @apply fixed inset-y-0 left-0 bg-ink flex flex-col z-40;
+    @apply fixed inset-y-0 left-0 bg-ink flex flex-col z-40 transition-transform duration-200;
     width: 260px;
   }
 
   .sidebar-item {
-    @apply flex items-center gap-3 px-4 py-2.5 rounded-control mx-2 text-white/60
+    @apply flex items-center gap-3 px-4 py-2.5 rounded-control mx-2 text-white/75
            transition-all duration-150 cursor-pointer font-medium;
     font-size: 14px;
     min-height: 44px;
@@ -210,12 +233,12 @@
   }
 
   .sidebar-item.active {
-    @apply bg-white/15 text-white;
+    @apply bg-kopi text-white font-semibold;
   }
 
   /* --- Page Header --- */
   .page-header {
-    @apply flex items-center justify-between mb-6;
+    @apply flex flex-wrap items-center justify-between gap-3 mb-6;
   }
 
   .page-title {
@@ -235,8 +258,16 @@
   }
 
   .conn-dot {
-    @apply w-2 h-2 rounded-full;
-    animation: pulseDot 2s ease-in-out infinite;
+    @apply w-2 h-2 rounded-full inline-block flex-shrink-0;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
   }
 
   /* --- Number formatting --- */

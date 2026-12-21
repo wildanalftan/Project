@@ -22,6 +22,7 @@ export const useAuthStore = create(
         } catch {}
         localStorage.removeItem('khi_token')
         localStorage.removeItem('khi_user')
+        localStorage.removeItem('khi-auth')
         set({ token: null, user: null })
       },
 

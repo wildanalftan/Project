@@ -3,20 +3,16 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
-use App\Models\Product;
-use App\Models\Setting;
 use App\Models\Transaction;
-use App\Models\TransactionItem;
-use App\Services\StockService;
+use App\Services\SaleService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 class TransactionController extends Controller
 {
-    public function __construct(private StockService $stock) {}
+    public function __construct(private SaleService $sales) {}
 
     /**
      * POST /api/transactions
@@ -32,7 +28,10 @@ class TransactionController extends Controller
             'is_offline'     => 'sometimes|boolean',
             'items'          => 'required|array|min:1',
             'items.*.product_id' => 'required|integer|exists:products,id',
-            'items.*.qty'    => 'required|numeric|min:0.001',
+            'items.*.qty'    => 'required|numeric|min:1',
+            'items.*.addons' => 'sometimes|array',
+            'items.*.addons.*.product_id' => 'required|integer|exists:products,id',
+            'items.*.addons.*.qty' => 'sometimes|numeric|min:1',
         ]);
 
         // Idempotency: check if already processed
@@ -40,7 +39,7 @@ class TransactionController extends Controller
             $existing = Transaction::where('client_uuid', $data['client_uuid'])->first();
             if ($existing) {
                 return response()->json([
-                    'data'      => $this->formatTransaction($existing->load('items')),
+                    'data'      => $this->formatForViewer($existing->load('items'), $request),
                     'duplicate' => true,
                 ]);
             }
@@ -48,7 +47,7 @@ class TransactionController extends Controller
 
         // Validate occurred_at within 24 hours of server time
         $occurredAt = isset($data['occurred_at'])
-            ? Carbon::parse($data['occurred_at'])
+            ? $this->toAppTime($data['occurred_at'])
             : now();
 
         if (abs($occurredAt->diffInHours(now())) > 24) {
@@ -57,103 +56,11 @@ class TransactionController extends Controller
             ]);
         }
 
-        $taxPercent = (float) Setting::getValue('tax_percent', 10);
-
-        $transaction = DB::transaction(function () use ($data, $occurredAt, $taxPercent, $request) {
-            $userId     = $request->user()->id;
-            $invoiceNo  = $this->stock->generateInvoiceNo($occurredAt);
-
-            // Build items with locked products
-            $itemsData   = [];
-            $subtotal    = 0;
-            $totalCogs   = 0;
-
-            // Sort items by product_id to prevent deadlocks
-            $sortedItems = collect($data['items'])->sortBy('product_id');
-
-            // Placeholder transaction to get ID for movements
-            $transaction = Transaction::create([
-                'invoice_no'     => $invoiceNo,
-                'client_uuid'    => $data['client_uuid'] ?? null,
-                'user_id'        => $userId,
-                'table_label'    => $data['table_label'] ?? null,
-                'subtotal'       => 0,
-                'tax_amount'     => 0,
-                'total'          => 0,
-                'payment_method' => $data['payment_method'],
-                'paid_amount'    => $data['paid_amount'],
-                'change_amount'  => 0,
-                'total_cogs'     => 0,
-                'gross_profit'   => 0,
-                'is_offline'     => $data['is_offline'] ?? false,
-                'occurred_at'    => $occurredAt,
-                'synced_at'      => isset($data['is_offline']) && $data['is_offline'] ? now() : null,
-            ]);
-
-            foreach ($sortedItems as $item) {
-                $product = Product::where('id', $item['product_id'])
-                    ->lockForUpdate()
-                    ->firstOrFail();
-
-                if (!$product->is_active) {
-                    throw ValidationException::withMessages([
-                        'items' => ["Produk {$product->name} tidak aktif."],
-                    ]);
-                }
-
-                [$unitCost, $lineCogs] = $this->stock->deductForSale(
-                    $product, (float) $item['qty'], $userId, $transaction
-                );
-
-                $lineTotal = (int) round($product->selling_price * $item['qty']);
-                $lineProfit = $lineTotal - $lineCogs;
-
-                $itemsData[] = [
-                    'transaction_id' => $transaction->id,
-                    'product_id'     => $product->id,
-                    'product_name'   => $product->name,
-                    'qty'            => $item['qty'],
-                    'unit_price'     => $product->selling_price,
-                    'unit_cost'      => $unitCost,
-                    'line_total'     => $lineTotal,
-                    'line_cogs'      => $lineCogs,
-                    'line_profit'    => $lineProfit,
-                    'created_at'     => now(),
-                    'updated_at'     => now(),
-                ];
-
-                $subtotal  += $lineTotal;
-                $totalCogs += $lineCogs;
-            }
-
-            TransactionItem::insert($itemsData);
-
-            $taxAmount    = (int) round($subtotal * $taxPercent / 100);
-            $total        = $subtotal + $taxAmount;
-            $changeAmount = max(0, $data['paid_amount'] - $total);
-            $grossProfit  = $total - $totalCogs;
-
-            // Validate paid_amount for tunai
-            if ($data['payment_method'] === 'tunai' && $data['paid_amount'] < $total) {
-                throw ValidationException::withMessages([
-                    'paid_amount' => ['Uang diterima kurang dari total pembayaran.'],
-                ]);
-            }
-
-            $transaction->update([
-                'subtotal'     => $subtotal,
-                'tax_amount'   => $taxAmount,
-                'total'        => $total,
-                'change_amount'=> $changeAmount,
-                'total_cogs'   => $totalCogs,
-                'gross_profit' => $grossProfit,
-            ]);
-
-            return $transaction;
-        });
+        [$transaction, $warnings] = $this->sales->create($data, $occurredAt, $request->user()->id, false);
 
         return response()->json([
-            'data' => $this->formatTransaction($transaction->load('items')),
+            'data'     => $this->formatForViewer($transaction->load(['items', 'user']), $request),
+            'warnings' => $warnings,
         ], 201);
     }
 
@@ -163,6 +70,11 @@ class TransactionController extends Controller
     public function index(Request $request): JsonResponse
     {
         $query = Transaction::with('user')->orderByDesc('occurred_at');
+
+        // Kasir hanya melihat transaksinya sendiri
+        if ($request->user()->role === 'kasir') {
+            $query->where('user_id', $request->user()->id);
+        }
 
         if ($from = $request->query('from')) {
             $query->where('occurred_at', '>=', Carbon::parse($from)->startOfDay());
@@ -177,7 +89,7 @@ class TransactionController extends Controller
         $paginated = $query->paginate(25);
 
         return response()->json([
-            'data' => $paginated->map(fn($t) => $this->formatTransaction($t)),
+            'data' => $paginated->map(fn($t) => $this->formatForViewer($t, $request)),
             'meta' => [
                 'total'        => $paginated->total(),
                 'current_page' => $paginated->currentPage(),
@@ -189,10 +101,13 @@ class TransactionController extends Controller
     /**
      * GET /api/transactions/{id}
      */
-    public function show(Transaction $transaction): JsonResponse
+    public function show(Request $request, Transaction $transaction): JsonResponse
     {
+        if ($request->user()->role === 'kasir' && $transaction->user_id !== $request->user()->id) {
+            return response()->json(['message' => 'Anda tidak memiliki izin untuk melihat transaksi ini.'], 403);
+        }
         $transaction->load(['items', 'user']);
-        return response()->json(['data' => $this->formatTransaction($transaction)]);
+        return response()->json(['data' => $this->formatForViewer($transaction, $request)]);
     }
 
     /**
@@ -201,15 +116,23 @@ class TransactionController extends Controller
     public function sync(Request $request): JsonResponse
     {
         $request->validate([
-            'transactions'   => 'required|array|min:1|max:20',
+            'transactions'                     => 'required|array|min:1|max:20',
+            'transactions.*.client_uuid'       => 'nullable|uuid',
+            'transactions.*.occurred_at'       => 'nullable|date',
+            'transactions.*.table_label'       => 'nullable|string|max:30',
+            'transactions.*.payment_method'    => 'required|in:tunai,qris,kartu',
+            'transactions.*.paid_amount'       => 'required|integer|min:0',
+            'transactions.*.items'             => 'required|array|min:1',
+            'transactions.*.items.*.product_id'=> 'required|integer|exists:products,id',
+            'transactions.*.items.*.qty'       => 'required|numeric|min:1',
+            'transactions.*.items.*.addons'    => 'sometimes|array',
+            'transactions.*.items.*.addons.*.product_id' => 'required|integer|exists:products,id',
+            'transactions.*.items.*.addons.*.qty' => 'sometimes|numeric|min:1',
         ]);
 
         $results = [];
         foreach ($request->transactions as $txData) {
             try {
-                $fakeRequest = Request::create('', 'POST', $txData);
-                $fakeRequest->headers->set('Authorization', $request->header('Authorization'));
-
                 // Check duplicate first
                 if (!empty($txData['client_uuid'])) {
                     $existing = Transaction::where('client_uuid', $txData['client_uuid'])->first();
@@ -218,22 +141,33 @@ class TransactionController extends Controller
                             'client_uuid' => $txData['client_uuid'],
                             'status'      => 'duplicate',
                             'invoice_no'  => $existing->invoice_no,
+                            'id'          => $existing->id,
                         ];
                         continue;
                     }
                 }
 
-                // Process via store
-                $txData['is_offline'] = true;
-                $mergedRequest        = new Request($txData);
-                $mergedRequest->setUserResolver($request->getUserResolver());
+                $occurredAt = isset($txData['occurred_at'])
+                    ? $this->toAppTime($txData['occurred_at'])
+                    : now();
 
-                $response = $this->processSingleOfflineTx($txData, $request->user()->id);
+                if (abs($occurredAt->diffInHours(now())) > 24) {
+                    $results[] = [
+                        'client_uuid' => $txData['client_uuid'] ?? null,
+                        'status'      => 'failed',
+                        'reason'      => 'Waktu transaksi tidak boleh berbeda lebih dari 24 jam dari waktu server.',
+                    ];
+                    continue;
+                }
+
+                [$tx, $warnings] = $this->sales->create($txData, $occurredAt, $request->user()->id, true);
                 $results[] = [
                     'client_uuid' => $txData['client_uuid'] ?? null,
                     'status'      => 'accepted',
-                    'invoice_no'  => $response->invoice_no,
-                    'total'       => $response->total,
+                    'id'          => $tx->id,
+                    'invoice_no'  => $tx->invoice_no,
+                    'total'       => $tx->total,
+                    'warnings'    => $warnings,
                 ];
             } catch (ValidationException $e) {
                 $results[] = [
@@ -242,10 +176,11 @@ class TransactionController extends Controller
                     'reason'      => collect($e->errors())->flatten()->first(),
                 ];
             } catch (\Throwable $e) {
+                report($e);
                 $results[] = [
                     'client_uuid' => $txData['client_uuid'] ?? null,
                     'status'      => 'failed',
-                    'reason'      => $e->getMessage(),
+                    'reason'      => 'Kesalahan server saat menyimpan transaksi. Hubungi admin.',
                 ];
             }
         }
@@ -255,86 +190,28 @@ class TransactionController extends Controller
 
     // ─── Private helpers ──────────────────────────────────────────────────────
 
-    private function processSingleOfflineTx(array $data, int $userId): Transaction
+    /**
+     * Waktu dari perangkat dikirim dalam ISO-8601 dengan zona (mis. UTC "…Z" dari toISOString()).
+     * Konversi ke zona waktu aplikasi sebelum disimpan, karena kolom DATETIME/TIMESTAMP
+     * menyimpan jam apa adanya tanpa zona. Tanpa ini transaksi tercatat 7 jam lebih awal (WIB).
+     */
+    private function toAppTime(string $value): Carbon
     {
-        $taxPercent = (float) Setting::getValue('tax_percent', 10);
-        $occurredAt = isset($data['occurred_at'])
-            ? Carbon::parse($data['occurred_at'])
-            : now();
+        return Carbon::parse($value)->setTimezone(config('app.timezone'));
+    }
 
-        return DB::transaction(function () use ($data, $occurredAt, $taxPercent, $userId) {
-            $invoiceNo   = $this->stock->generateInvoiceNo($occurredAt);
-            $sortedItems = collect($data['items'])->sortBy('product_id');
-
-            $transaction = Transaction::create([
-                'invoice_no'     => $invoiceNo,
-                'client_uuid'    => $data['client_uuid'] ?? null,
-                'user_id'        => $userId,
-                'table_label'    => $data['table_label'] ?? null,
-                'subtotal'       => 0,
-                'tax_amount'     => 0,
-                'total'          => 0,
-                'payment_method' => $data['payment_method'],
-                'paid_amount'    => $data['paid_amount'],
-                'change_amount'  => 0,
-                'total_cogs'     => 0,
-                'gross_profit'   => 0,
-                'is_offline'     => true,
-                'occurred_at'    => $occurredAt,
-                'synced_at'      => now(),
-            ]);
-
-            $itemsData = [];
-            $subtotal  = 0;
-            $totalCogs = 0;
-
-            foreach ($sortedItems as $item) {
-                $product = Product::where('id', $item['product_id'])
-                    ->lockForUpdate()
-                    ->firstOrFail();
-
-                [$unitCost, $lineCogs] = $this->stock->deductForSale(
-                    $product, (float) $item['qty'], $userId, $transaction
-                );
-
-                $lineTotal  = (int) round($product->selling_price * $item['qty']);
-                $lineProfit = $lineTotal - $lineCogs;
-
-                $itemsData[] = [
-                    'transaction_id' => $transaction->id,
-                    'product_id'     => $product->id,
-                    'product_name'   => $product->name,
-                    'qty'            => $item['qty'],
-                    'unit_price'     => $product->selling_price,
-                    'unit_cost'      => $unitCost,
-                    'line_total'     => $lineTotal,
-                    'line_cogs'      => $lineCogs,
-                    'line_profit'    => $lineProfit,
-                    'created_at'     => now(),
-                    'updated_at'     => now(),
-                ];
-
-                $subtotal  += $lineTotal;
-                $totalCogs += $lineCogs;
-            }
-
-            TransactionItem::insert($itemsData);
-
-            $taxAmount   = (int) round($subtotal * $taxPercent / 100);
-            $total       = $subtotal + $taxAmount;
-            $grossProfit = $total - $totalCogs;
-
-            $transaction->update([
-                'subtotal'     => $subtotal,
-                'tax_amount'   => $taxAmount,
-                'total'        => $total,
-                'change_amount'=> max(0, $data['paid_amount'] - $total),
-                'total_cogs'   => $totalCogs,
-                'gross_profit' => $grossProfit,
-            ]);
-
-            return $transaction;
-        });
+    /**
+     * Kasir tidak boleh melihat informasi HPP/laba.
+     */
+    private function formatForViewer(Transaction $t, Request $request): array
+    {
+        $data = $this->formatTransaction($t);
+        if ($request->user()->role !== 'kasir') {
+            return $data;
+        }
+        unset($data['total_cogs'], $data['gross_profit']);
+        $data['items'] = collect($data['items'])->map(fn($i) => collect($i)->except(['unit_cost', 'line_cogs', 'line_profit', 'recipe_version_id'])->all())->all();
+        return $data;
     }
 
     private function formatTransaction(Transaction $t): array
@@ -357,8 +234,12 @@ class TransactionController extends Controller
             'is_offline'     => $t->is_offline,
             'occurred_at'    => $t->occurred_at,
             'items'          => $t->relationLoaded('items') ? $t->items->map(fn($i) => [
-                'product_id'   => $i->product_id,
-                'product_name' => $i->product_name,
+                'id'             => $i->id,
+                'product_id'     => $i->product_id,
+                'item_type'      => $i->item_type,
+                'parent_item_id' => $i->parent_item_id,
+                'recipe_version_id' => $i->recipe_version_id,
+                'product_name'   => $i->product_name,
                 'qty'          => $i->qty,
                 'unit_price'   => $i->unit_price,
                 'unit_cost'    => $i->unit_cost,

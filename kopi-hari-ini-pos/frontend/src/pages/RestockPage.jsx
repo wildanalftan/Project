@@ -1,238 +1,299 @@
-import React, { useState } from 'react'
+import React, { useState, useEffect } from 'react'
+import { useSearchParams, Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Plus, Info, Truck } from 'lucide-react'
+import { Truck, Info, ArrowLeft } from 'lucide-react'
 import api from '../lib/api'
-import { fmt, fmtQty, fmtDate } from '../lib/fmt'
+import { fmtCost, fmtQty, fmtDate } from '../lib/fmt'
 import { useToast } from '../components/ui/Toast'
-import Modal from '../components/ui/Modal'
-import { TableSkeleton, EmptyState } from '../components/ui/States'
+import { TableSkeleton, EmptyState, ErrorState } from '../components/ui/States'
 
 export default function RestockPage() {
-  const qc    = useQueryClient()
+  const qc = useQueryClient()
   const toast = useToast()
+  const [searchParams] = useSearchParams()
 
-  const [modalOpen, setModalOpen] = useState(false)
-
-  const { data: restocks = [], isLoading } = useQuery({
-    queryKey: ['restocks'],
-    queryFn: () => api.get('/restocks').then(r => r.data.data ?? []),
+  const [form, setForm] = useState({
+    product_id: searchParams.get('product_id') || '',
+    qty: '',
+    unit_cost: '',
+    pack_count: '',
+    pack_size: '',
+    pack_price: '',
+    supplier: '',
+    note: '',
   })
-
-  return (
-    <div className="flex flex-col gap-6 animate-fade-in">
-      <div className="page-header">
-        <h1 className="page-title">Restock Bahan</h1>
-        <button onClick={() => setModalOpen(true)} className="btn btn-primary gap-2">
-          <Plus size={16} /> Tambah Restock
-        </button>
-      </div>
-
-      {/* HPP info banner */}
-      <div className="flex items-start gap-3 p-4 bg-offline-10 border border-offline/30 rounded-card">
-        <Info size={18} className="text-offline mt-0.5 flex-shrink-0" />
-        <div className="text-sm text-ink-70">
-          <p className="font-semibold text-ink">HPP dihitung otomatis saat restock</p>
-          <p>Metode rata-rata tertimbang: HPP_baru = (Stok_lama × HPP_lama + Qty_masuk × Harga_satuan) ÷ (Stok_lama + Qty_masuk)</p>
-        </div>
-      </div>
-
-      <div className="table-wrapper">
-        <table className="table">
-          <thead>
-            <tr>
-              <th>Tanggal</th>
-              <th>Produk</th>
-              <th className="text-right">Qty</th>
-              <th className="text-right">Harga Satuan</th>
-              <th className="text-right">HPP Sebelum</th>
-              <th className="text-right">HPP Sesudah</th>
-              <th>Supplier</th>
-              <th>Oleh</th>
-            </tr>
-          </thead>
-          <tbody>
-            {isLoading ? (
-              <TableSkeleton rows={8} cols={8} />
-            ) : restocks.length === 0 ? (
-              <tr><td colSpan={8}><EmptyState icon={Truck} title="Belum ada data restock" /></td></tr>
-            ) : (
-              restocks.map((r) => (
-                <tr key={r.id}>
-                  <td className="text-ink-45 text-sm">{fmtDate(r.received_at)}</td>
-                  <td>
-                    <p className="font-medium text-ink">{r.product_name}</p>
-                  </td>
-                  <td className="text-right tabular font-semibold">{fmtQty(r.qty, '')}</td>
-                  <td className="text-right tabular">{fmt(r.unit_cost)}</td>
-                  <td className="text-right tabular text-ink-45">{fmt(r.cost_before)}</td>
-                  <td className="text-right tabular font-semibold text-kopi">{fmt(r.cost_after)}</td>
-                  <td className="text-ink-70">{r.supplier ?? '—'}</td>
-                  <td className="text-ink-45 text-sm">{r.user_name}</td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
-
-      <RestockFormModal
-        open={modalOpen}
-        onClose={() => setModalOpen(false)}
-        onSuccess={() => {
-          setModalOpen(false)
-          qc.invalidateQueries(['restocks'])
-          qc.invalidateQueries(['products'])
-        }}
-      />
-    </div>
-  )
-}
-
-function RestockFormModal({ open, onClose, onSuccess }) {
-  const toast = useToast()
-  const [form, setForm] = useState({ product_id: '', qty: '', unit_cost: '', supplier: '', note: '' })
+  // 'pack' = beli per kemasan (mis. 2 pack × 1.000 ml @ Rp20.000); 'unit' = per satuan dasar
+  const [mode, setMode] = useState('pack')
   const [preview, setPreview] = useState(null)
   const [previewLoading, setPreviewLoading] = useState(false)
 
   const { data: products = [] } = useQuery({
-    queryKey: ['products-list'],
-    queryFn: () => api.get('/products').then(r => r.data.data ?? []),
-    enabled: open,
+    queryKey: ['products', 'bahan-aktif'],
+    queryFn: () => api.get('/products?type=bahan&per_page=all&active=1').then((r) => r.data.data ?? []),
   })
 
-  const fetchPreview = async () => {
-    if (!form.product_id || !form.qty || !form.unit_cost) return
-    setPreviewLoading(true)
-    try {
-      const res = await api.post('/restocks/preview', {
-        product_id: parseInt(form.product_id),
-        qty:        parseFloat(form.qty),
-        unit_cost:  parseInt(form.unit_cost),
-      })
-      setPreview(res.data.data)
-    } catch {}
-    finally { setPreviewLoading(false) }
+  const { data: restocks = [], isLoading, isError, refetch } = useQuery({
+    queryKey: ['restocks'],
+    queryFn: () => api.get('/restocks').then((r) => r.data.data ?? []),
+  })
+
+  const selectedProduct = products.find((p) => String(p.id) === String(form.product_id))
+
+  const quantities = () => {
+    if (mode === 'pack') {
+      const pc = parseFloat(form.pack_count), ps = parseFloat(form.pack_size), pp = parseInt(form.pack_price, 10)
+      return pc > 0 && ps > 0 && pp > 0 ? { pack_count: pc, pack_size: ps, pack_price: pp } : null
+    }
+    const q = parseFloat(form.qty), c = parseFloat(form.unit_cost)
+    return q > 0 && c > 0 ? { qty: q, unit_cost: c } : null
   }
 
+  // Pratinjau HPP otomatis setelah bahan & jumlah/harga terisi
+  useEffect(() => {
+    const q = quantities()
+    if (!form.product_id || !q) {
+      setPreview(null)
+      return
+    }
+
+    const timer = setTimeout(async () => {
+      setPreviewLoading(true)
+      try {
+        const res = await api.post('/restocks/preview', { product_id: parseInt(form.product_id, 10), ...q })
+        setPreview(res.data.data)
+      } catch {
+        setPreview(null)
+      } finally {
+        setPreviewLoading(false)
+      }
+    }, 250)
+
+    return () => clearTimeout(timer)
+  }, [form.product_id, form.qty, form.unit_cost, form.pack_count, form.pack_size, form.pack_price, mode]) // eslint-disable-line react-hooks/exhaustive-deps
+
   const mutation = useMutation({
-    mutationFn: (data) => api.post('/restocks', data),
-    onSuccess: () => { toast('Restock berhasil dicatat', 'success'); onSuccess() },
-    onError: (err) => toast(err?.response?.data?.message ?? 'Gagal menyimpan', 'error'),
+    mutationFn: (payload) => api.post('/restocks', payload),
+    onSuccess: (res) => {
+      const r = res.data.data
+      toast(
+        `Restock berhasil. HPP ${r.product_name} ${fmtCost(r.cost_before)} → ${fmtCost(r.cost_after)} per ${r.unit}`,
+        'success'
+      )
+      setForm({ product_id: '', qty: '', unit_cost: '', pack_count: '', pack_size: '', pack_price: '', supplier: '', note: '' })
+      setPreview(null)
+      qc.invalidateQueries({ queryKey: ['restocks'] })
+      qc.invalidateQueries({ queryKey: ['products'] })
+    },
+    onError: (err) => toast(err?.response?.data?.message ?? 'Gagal mencatat restock', 'error'),
   })
 
   const handleSubmit = (e) => {
     e.preventDefault()
+    const q = quantities()
+    if (!q) {
+      toast('Lengkapi jumlah dan harga beli', 'warning')
+      return
+    }
     mutation.mutate({
-      product_id: parseInt(form.product_id),
-      qty:        parseFloat(form.qty),
-      unit_cost:  parseInt(form.unit_cost),
-      supplier:   form.supplier || null,
-      note:       form.note || null,
+      product_id: parseInt(form.product_id, 10),
+      ...q,
+      supplier: form.supplier.trim() || null,
+      note: form.note.trim() || null,
     })
   }
 
   return (
-    <Modal open={open} onClose={onClose} title="Tambah Restock" size="md">
-      <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+    <div className="flex flex-col gap-6 animate-fade-in">
+      <div className="page-header mb-0">
         <div>
-          <label className="form-label">Produk *</label>
-          <select
-            className="form-select"
-            value={form.product_id}
-            onChange={(e) => { setForm({ ...form, product_id: e.target.value }); setPreview(null) }}
-            required
-          >
-            <option value="">Pilih produk</option>
-            {products.map((p) => (
-              <option key={p.id} value={p.id}>{p.name} — Stok: {parseFloat(p.stock_qty)} {p.unit}</option>
-            ))}
-          </select>
+          <Link to="/stok/bahan" className="inline-flex items-center gap-1 text-sm text-ink-70 hover:text-ink mb-1">
+            <ArrowLeft size={14} aria-hidden="true" /> Bahan Baku
+          </Link>
+          <h1 className="page-title">Restock Bahan Baku</h1>
+          <p className="text-sm text-ink-70 mt-0.5">
+            Catat pembelian bahan baku; HPP per satuan diperbarui otomatis
+          </p>
         </div>
+      </div>
 
-        <div className="grid grid-cols-2 gap-4">
-          <div>
-            <label className="form-label">Qty Masuk *</label>
-            <input
-              type="number"
-              className="form-input"
-              placeholder="0"
-              value={form.qty}
-              onChange={(e) => { setForm({ ...form, qty: e.target.value }); setPreview(null) }}
-              required min="0.001" step="0.001"
-            />
-          </div>
-          <div>
-            <label className="form-label">Harga Satuan (Rp) *</label>
-            <input
-              type="number"
-              className="form-input"
-              placeholder="0"
-              value={form.unit_cost}
-              onChange={(e) => { setForm({ ...form, unit_cost: e.target.value }); setPreview(null) }}
-              required min="1"
-            />
-          </div>
-        </div>
-
-        {/* Preview HPP */}
-        <button
-          type="button"
-          onClick={fetchPreview}
-          disabled={!form.product_id || !form.qty || !form.unit_cost || previewLoading}
-          className="btn btn-secondary btn-sm gap-2"
-        >
-          {previewLoading ? 'Menghitung…' : 'Hitung Perubahan HPP'}
-        </button>
-
-        {preview && (
-          <div className="bg-kopi-10 border border-kopi/20 rounded-control p-4 flex flex-col gap-2 text-sm animate-fade-in">
-            <p className="font-semibold text-kopi">Prakiraan Perubahan HPP</p>
-            <div className="grid grid-cols-3 gap-2 text-center">
-              <div>
-                <p className="text-ink-45 text-xs">HPP Sekarang</p>
-                <p className="font-bold tabular">{fmt(preview.cost_before)}</p>
-              </div>
-              <div className="flex items-center justify-center text-kopi">→</div>
-              <div>
-                <p className="text-ink-45 text-xs">HPP Baru</p>
-                <p className="font-bold tabular text-kopi">{fmt(preview.cost_after)}</p>
-              </div>
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* LEFT: Restock form */}
+        <section className="lg:col-span-5 card p-6">
+          <h2 className="font-display font-semibold text-ink text-lg mb-4">Catat Barang Masuk</h2>
+          <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+            <div>
+              <label htmlFor="restock-product" className="form-label">Bahan *</label>
+              <select
+                id="restock-product"
+                className="form-select"
+                value={form.product_id}
+                onChange={(e) => setForm({ ...form, product_id: e.target.value })}
+                required
+              >
+                <option value="">Pilih bahan</option>
+                {products.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} (Stok: {parseFloat(p.stock_qty)} {p.unit})
+                  </option>
+                ))}
+              </select>
+              {selectedProduct && (
+                <p className="text-xs text-ink-45 mt-1">
+                  Stok saat ini: <strong className="text-ink">{fmtQty(selectedProduct.stock_qty, selectedProduct.unit)}</strong> · HPP sekarang:{' '}
+                  <strong className="text-ink">{fmtCost(selectedProduct.current_cost)}/{selectedProduct.unit}</strong>
+                </p>
+              )}
             </div>
-            <p className="text-ink-45 text-xs text-center">
-              Stok baru: {preview.qty_after} {preview.unit}
-            </p>
+
+            <div className="flex gap-2" role="tablist" aria-label="Cara input jumlah">
+              <button type="button" role="tab" aria-selected={mode === 'pack'} className={`chip ${mode === 'pack' ? 'active' : ''}`} onClick={() => setMode('pack')}>Per kemasan</button>
+              <button type="button" role="tab" aria-selected={mode === 'unit'} className={`chip ${mode === 'unit' ? 'active' : ''}`} onClick={() => setMode('unit')}>Per satuan dasar</button>
+            </div>
+
+            {mode === 'pack' ? (
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label htmlFor="restock-pc" className="form-label">Jumlah kemasan *</label>
+                  <input id="restock-pc" type="number" className="form-input" placeholder="2" min="0.001" step="0.001" required
+                    value={form.pack_count} onChange={(e) => setForm({ ...form, pack_count: e.target.value })} />
+                </div>
+                <div>
+                  <label htmlFor="restock-ps" className="form-label">Isi / kemasan ({selectedProduct?.unit ?? 'satuan'}) *</label>
+                  <input id="restock-ps" type="number" className="form-input" placeholder="1000" min="0.001" step="0.001" required
+                    value={form.pack_size} onChange={(e) => setForm({ ...form, pack_size: e.target.value })} />
+                </div>
+                <div>
+                  <label htmlFor="restock-pp" className="form-label">Harga / kemasan *</label>
+                  <input id="restock-pp" type="number" className="form-input" placeholder="20000" min="1" required
+                    value={form.pack_price} onChange={(e) => setForm({ ...form, pack_price: e.target.value })} />
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="restock-qty" className="form-label">Jumlah masuk ({selectedProduct?.unit ?? 'satuan'}) *</label>
+                  <input id="restock-qty" type="number" className="form-input" placeholder="0" min="0.001" step="0.001" required
+                    value={form.qty} onChange={(e) => setForm({ ...form, qty: e.target.value })} />
+                </div>
+                <div>
+                  <label htmlFor="restock-cost" className="form-label">Harga beli / {selectedProduct?.unit ?? 'satuan'} (Rp) *</label>
+                  <input id="restock-cost" type="number" className="form-input" placeholder="20" min="0.0001" step="0.0001" required
+                    value={form.unit_cost} onChange={(e) => setForm({ ...form, unit_cost: e.target.value })} />
+                </div>
+              </div>
+            )}
+
+            {/* Live HPP Preview Box */}
+            {previewLoading && (
+              <div className="p-3 rounded-control bg-ground text-xs text-ink-70">
+                Menghitung pratinjau HPP baru…
+              </div>
+            )}
+            {preview && !previewLoading && (
+              <div className="bg-kopi-10 border border-kopi/25 rounded-control p-4 flex flex-col gap-2 text-sm">
+                <div className="flex items-center gap-2 font-semibold text-kopi">
+                  <Info size={16} aria-hidden="true" />
+                  <span>
+                    HPP baru ({preview.method === 'fifo' ? 'FIFO' : 'rata-rata tertimbang'})
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 items-center text-center pt-1">
+                  <div>
+                    <p className="text-xs text-ink-70">HPP Sebelum</p>
+                    <p className="font-bold tabular text-ink">{fmtCost(preview.cost_before)}</p>
+                  </div>
+                  <div className="text-kopi font-bold">→</div>
+                  <div>
+                    <p className="text-xs text-ink-70">HPP Sesudah</p>
+                    <p className="font-bold tabular text-kopi text-base">{fmtCost(preview.cost_after)}</p>
+                  </div>
+                </div>
+                <p className="text-xs text-ink-70 text-center">
+                  Masuk {fmtCost(preview.unit_cost)}/{preview.unit} · stok baru <strong className="tabular">{fmtQty(preview.stock_after, preview.unit)}</strong>
+                </p>
+              </div>
+            )}
+
+            <div>
+              <label htmlFor="restock-supplier" className="form-label">Pemasok</label>
+              <input
+                id="restock-supplier"
+                type="text"
+                className="form-input"
+                placeholder="Nama pemasok (opsional)"
+                value={form.supplier}
+                onChange={(e) => setForm({ ...form, supplier: e.target.value })}
+              />
+            </div>
+
+            <div>
+              <label htmlFor="restock-note" className="form-label">Catatan</label>
+              <input
+                id="restock-note"
+                type="text"
+                className="form-input"
+                placeholder="Catatan pembelian (opsional)"
+                value={form.note}
+                onChange={(e) => setForm({ ...form, note: e.target.value })}
+              />
+            </div>
+
+            <button type="submit" disabled={mutation.isPending} className="btn btn-primary btn-lg w-full">
+              {mutation.isPending ? 'Menyimpan…' : 'Simpan Restock'}
+            </button>
+          </form>
+        </section>
+
+        {/* RIGHT: Recent restock history */}
+        <section className="lg:col-span-7 table-wrapper bg-surface">
+          <div className="px-5 py-4 border-b border-line">
+            <h2 className="font-display font-semibold text-ink text-lg">Riwayat Restock Terbaru</h2>
           </div>
-        )}
-
-        <div>
-          <label className="form-label">Supplier</label>
-          <input
-            type="text"
-            className="form-input"
-            placeholder="Nama supplier (opsional)"
-            value={form.supplier}
-            onChange={(e) => setForm({ ...form, supplier: e.target.value })}
-          />
-        </div>
-
-        <div>
-          <label className="form-label">Catatan</label>
-          <input
-            type="text"
-            className="form-input"
-            placeholder="Catatan tambahan (opsional)"
-            value={form.note}
-            onChange={(e) => setForm({ ...form, note: e.target.value })}
-          />
-        </div>
-
-        <div className="flex gap-3 pt-2">
-          <button type="button" onClick={onClose} className="btn btn-secondary flex-1">Batal</button>
-          <button type="submit" disabled={mutation.isPending} className="btn btn-primary flex-1">
-            {mutation.isPending ? 'Menyimpan…' : 'Simpan Restock'}
-          </button>
-        </div>
-      </form>
-    </Modal>
+          {isError ? (
+            <ErrorState message="Gagal memuat riwayat restock." onRetry={() => refetch()} />
+          ) : (
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Tanggal</th>
+                  <th>Bahan</th>
+                  <th className="text-right">Qty</th>
+                  <th className="text-right">Harga / satuan</th>
+                  <th className="text-right">HPP Sebelum</th>
+                  <th className="text-right">HPP Sesudah</th>
+                  <th>Pemasok</th>
+                </tr>
+              </thead>
+              <tbody>
+                {isLoading ? (
+                  <TableSkeleton rows={6} cols={7} />
+                ) : restocks.length === 0 ? (
+                  <tr>
+                    <td colSpan={7}>
+                      <EmptyState icon={Truck} title="Belum ada riwayat restock" message="Catat barang masuk melalui formulir di sebelah kiri." />
+                    </td>
+                  </tr>
+                ) : (
+                  restocks.map((r) => (
+                    <tr key={r.id}>
+                      <td className="text-ink-70 text-xs">{fmtDate(r.received_at)}</td>
+                      <td>
+                        <p className="font-medium text-ink">{r.product_name}</p>
+                        <p className="text-xs text-ink-45">Oleh {r.user_name}</p>
+                      </td>
+                      <td className="text-right tabular font-semibold">{fmtQty(r.qty, r.unit)}</td>
+                      <td className="text-right tabular">{fmtCost(r.unit_cost)}</td>
+                      <td className="text-right tabular text-ink-45">{fmtCost(r.cost_before)}</td>
+                      <td className="text-right tabular font-semibold text-kopi">{fmtCost(r.cost_after)}</td>
+                      <td className="text-ink-70 text-sm">{r.supplier || '-'}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          )}
+        </section>
+      </div>
+    </div>
   )
 }

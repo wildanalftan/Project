@@ -19,14 +19,14 @@ Route::prefix('auth')->group(function () {
     Route::post('/login', [AuthController::class, 'login'])
         ->middleware('throttle:5,1'); // 5 attempts per minute
 
-    Route::middleware(['auth:sanctum'])->group(function () {
+    Route::middleware(['auth:sanctum', 'active'])->group(function () {
         Route::post('/logout', [AuthController::class, 'logout']);
         Route::get('/me',      [AuthController::class, 'me']);
     });
 });
 
 // ─── Authenticated routes ─────────────────────────────────────────────────────
-Route::middleware(['auth:sanctum', 'throttle:120,1'])->group(function () {
+Route::middleware(['auth:sanctum', 'active', 'throttle:120,1'])->group(function () {
 
     // Categories (all roles)
     Route::get('/categories', [ProductController::class, 'categories']);
@@ -35,13 +35,18 @@ Route::middleware(['auth:sanctum', 'throttle:120,1'])->group(function () {
     Route::get('/products/pos', [ProductController::class, 'posProducts'])
         ->middleware('role:admin,kasir');
 
-    // Products management (admin only for write operations)
-    Route::get('/products',            [ProductController::class, 'index']);
-    Route::post('/products/import',    [ProductController::class, 'import'])->middleware('role:admin');
-    Route::post('/products',           [ProductController::class, 'store'])->middleware('role:admin');
-    Route::put('/products/{product}',  [ProductController::class, 'update'])->middleware('role:admin');
-    Route::delete('/products/{product}',[ProductController::class, 'destroy'])->middleware('role:admin');
+    // Products management (admin only)
+    Route::middleware('role:admin')->group(function () {
+        Route::get('/products',            [ProductController::class, 'index']);
+        Route::post('/products/import',    [ProductController::class, 'import']);
+        Route::post('/products',           [ProductController::class, 'store']);
+        Route::put('/products/{product}',  [ProductController::class, 'update']);
+        Route::delete('/products/{product}',[ProductController::class, 'destroy']);
+        Route::post('/products/{product}/recipes', [ProductController::class, 'storeRecipe']);
+    });
     Route::get('/products/{product}/summary', [ProductController::class, 'summary'])
+        ->middleware('role:admin,manajer');
+    Route::get('/products/{product}/recipes', [ProductController::class, 'recipes'])
         ->middleware('role:admin,manajer');
 
     // Restocks (admin only)
@@ -87,6 +92,8 @@ Route::middleware(['auth:sanctum', 'throttle:120,1'])->group(function () {
         Route::get('/reports/profit-loss',        [DashboardController::class, 'profitLoss']);
         Route::get('/reports/profit-loss/export', [DashboardController::class, 'exportProfitLoss']);
         Route::post('/reports/expenses',          [DashboardController::class, 'storeExpense']);
+        Route::put('/reports/expenses/{expense}', [DashboardController::class, 'updateExpense']);
+        Route::delete('/reports/expenses/{expense}', [DashboardController::class, 'destroyExpense']);
     });
 
     // Settings

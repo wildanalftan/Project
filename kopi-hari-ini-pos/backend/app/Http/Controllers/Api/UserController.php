@@ -70,6 +70,23 @@ class UserController extends Controller
             'password'  => 'sometimes|nullable|string|min:8',
         ]);
 
+        $actor = $request->user();
+        $deactivating = array_key_exists('is_active', $data) && !$data['is_active'];
+        $demoting     = isset($data['role']) && $data['role'] !== 'admin';
+
+        if ($user->id === $actor->id && ($deactivating || $demoting)) {
+            return response()->json([
+                'message' => 'Anda tidak dapat menonaktifkan atau menurunkan peran akun Anda sendiri.',
+            ], 422);
+        }
+
+        if ($user->role === 'admin' && $user->is_active && ($deactivating || $demoting)) {
+            $otherAdmins = User::where('role', 'admin')->where('is_active', true)->where('id', '!=', $user->id)->count();
+            if ($otherAdmins === 0) {
+                return response()->json(['message' => 'Harus ada minimal satu admin aktif.'], 422);
+            }
+        }
+
         if (isset($data['password']) && $data['password']) {
             $data['password'] = Hash::make($data['password'], ['rounds' => 12]);
         } else {
@@ -77,6 +94,11 @@ class UserController extends Controller
         }
 
         $user->update($data);
+
+        // Cabut semua sesi login bila akun dinonaktifkan atau password direset
+        if ($deactivating || isset($data['password'])) {
+            $user->tokens()->delete();
+        }
 
         return response()->json(['data' => $user]);
     }

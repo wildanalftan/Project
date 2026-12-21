@@ -9,7 +9,12 @@ class Product extends Model
 {
     use HasFactory;
 
+    public const TYPE_BAHAN = 'bahan';
+    public const TYPE_MENU  = 'menu';
+    public const TYPE_ADDON = 'addon';
+
     protected $fillable = [
+        'type',
         'category_id',
         'sku',
         'name',
@@ -26,7 +31,7 @@ class Product extends Model
     {
         return [
             'selling_price'       => 'integer',
-            'current_cost'        => 'integer',
+            'current_cost'        => 'float',
             'stock_qty'           => 'float',
             'low_stock_threshold' => 'float',
             'is_active'           => 'boolean',
@@ -42,7 +47,7 @@ class Product extends Model
 
     public function stockBatches()
     {
-        return $this->hasMany(StockBatch::class)->orderBy('received_at');
+        return $this->hasMany(StockBatch::class)->orderBy('received_at')->orderBy('id');
     }
 
     public function restocks()
@@ -63,6 +68,37 @@ class Product extends Model
     public function opnameItems()
     {
         return $this->hasMany(OpnameItem::class);
+    }
+
+    public function recipeVersions()
+    {
+        return $this->hasMany(RecipeVersion::class)->orderByDesc('version');
+    }
+
+    /** Versi resep terbaru = resep yang berlaku. */
+    public function activeRecipe()
+    {
+        return $this->hasOne(RecipeVersion::class)->ofMany('version', 'max');
+    }
+
+    public function isBahan(): bool
+    {
+        return $this->type === self::TYPE_BAHAN;
+    }
+
+    public function isSellable(): bool
+    {
+        return in_array($this->type, [self::TYPE_MENU, self::TYPE_ADDON], true);
+    }
+
+    public function scopeBahan($query)
+    {
+        return $query->where('type', self::TYPE_BAHAN);
+    }
+
+    public function scopeSellable($query)
+    {
+        return $query->whereIn('type', [self::TYPE_MENU, self::TYPE_ADDON]);
     }
 
     // ─── Helpers ─────────────────────────────────────────────────────────────

@@ -1,0 +1,61 @@
+# syntax=docker/dockerfile:1
+# =============================================================================
+# Kopi Hari Ini POS – image untuk Vercel (Container Runtime)
+# Satu container FrankenPHP menjalankan API Laravel (/api/*) sekaligus
+# menyajikan build React (semua path lain) dari folder public/.
+# Dibangun oleh Vercel dari root repositori (folder kopi-hari-ini-pos).
+# =============================================================================
+
+# ---- 1. Build frontend React ------------------------------------------------
+FROM node:22-alpine AS frontend
+WORKDIR /src/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
+
+# ---- 2. Dependensi Composer (tanpa paket dev) -------------------------------
+FROM composer:2 AS vendor
+WORKDIR /app
+COPY backend/composer.json backend/composer.lock ./
+RUN composer install --no-dev --no-interaction --no-scripts --no-progress \
+        --prefer-dist --optimize-autoloader --ignore-platform-reqs
+
+# ---- 3. Runtime FrankenPHP (PHP 8.4) ----------------------------------------
+FROM dunglas/frankenphp:1-php8.4-alpine
+
+RUN install-php-extensions pdo_mysql bcmath intl opcache \
+ && cp "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini"
+COPY deploy/php.ini "$PHP_INI_DIR/conf.d/zz-kopihariini.ini"
+
+WORKDIR /app
+COPY backend/ ./
+COPY --from=vendor /app/vendor ./vendor
+
+# Build React terbaru menggantikan build lama di public/
+RUN rm -rf public/assets public/index.html
+COPY --from=frontend /src/frontend/dist/ ./public/
+
+# Folder tulis Laravel (sementara; isi hilang saat instance berhenti)
+RUN mkdir -p storage/framework/cache/data storage/framework/sessions \
+             storage/framework/views storage/logs bootstrap/cache \
+ && php artisan package:discover --ansi \
+ && chmod -R ug+rwX storage bootstrap/cache
+
+COPY deploy/Caddyfile /etc/caddy/Caddyfile
+
+# Nilai aman bawaan; semua bisa ditimpa dari Environment Variables Vercel
+ENV PORT=80 \
+    APP_ENV=production \
+    APP_DEBUG=false \
+    LOG_CHANNEL=stderr \
+    LOG_LEVEL=warning \
+    SESSION_DRIVER=cookie \
+    CACHE_STORE=database \
+    QUEUE_CONNECTION=sync \
+    FILESYSTEM_DISK=local \
+    APP_TIMEZONE=Asia/Jakarta \
+    DB_TIMEZONE=+07:00 \
+    MYSQL_ATTR_SSL_CA=/etc/ssl/certs/ca-certificates.crt
+
+CMD ["frankenphp", "run", "--config", "/etc/caddy/Caddyfile"]

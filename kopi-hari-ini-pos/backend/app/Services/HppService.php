@@ -6,137 +6,101 @@ use App\Models\Product;
 use App\Models\Setting;
 use App\Models\StockBatch;
 
+/**
+ * Perhitungan HPP bahan.
+ * HPP per satuan bahan disimpan 4 desimal (mis. Rp18,5/ml) agar bahan bersatuan kecil
+ * (gram/ml) tidak kehilangan presisi. Nilai uang transaksi tetap dibulatkan ke rupiah per baris.
+ */
 class HppService
 {
-    /**
-     * Get the active HPP calculation method from settings.
-     */
+    public const COST_DECIMALS = 4;
+
     public function getMethod(): string
     {
         return Setting::getValue('hpp_method', 'weighted_average');
     }
 
-    /**
-     * Calculate the new weighted average cost after a restock.
-     * Formula: ((Q_old * C_old) + (Q_in * C_in)) / (Q_old + Q_in)
-     *
-     * Edge case: if old stock is 0, new cost is simply the incoming cost.
-     * Result is rounded to nearest integer (half-up) as per spec.
-     */
-    public function calculateWeightedAverage(
-        float $qtyOld,
-        int   $costOld,
-        float $qtyIn,
-        int   $costIn
-    ): int {
-        if ($qtyOld <= 0) {
-            return $costIn;
-        }
-
-        $totalValue = ($qtyOld * $costOld) + ($qtyIn * $costIn);
-        $totalQty   = $qtyOld + $qtyIn;
-
-        return (int) round($totalValue / $totalQty);
+    public static function roundCost(float $value): float
+    {
+        return round($value, self::COST_DECIMALS);
     }
 
     /**
-     * Preview the new HPP without persisting — used by /restocks/preview endpoint.
+     * Rata-rata tertimbang: ((Q_lama × C_lama) + (Q_masuk × C_masuk)) / (Q_lama + Q_masuk).
+     * Bila stok lama ≤ 0, HPP baru = harga beli masuk.
      */
-    public function previewRestockCost(Product $product, float $qtyIn, int $costIn): array
+    public function calculateWeightedAverage(float $qtyOld, float $costOld, float $qtyIn, float $costIn): float
     {
-        $method = $this->getMethod();
-
-        if ($method === 'fifo') {
-            // Under FIFO, the new cost doesn't change immediately on incoming —
-            // it's recalculated from remaining batches, but for preview we show
-            // weighted average of existing batches + new batch.
-            $newCost = $this->calculateWeightedAverage(
-                $product->stock_qty,
-                $product->current_cost,
-                $qtyIn,
-                $costIn
-            );
-        } else {
-            $newCost = $this->calculateWeightedAverage(
-                $product->stock_qty,
-                $product->current_cost,
-                $qtyIn,
-                $costIn
-            );
+        if ($qtyOld <= 0) {
+            return self::roundCost($costIn);
         }
+        $totalQty = $qtyOld + $qtyIn;
+        return self::roundCost((($qtyOld * $costOld) + ($qtyIn * $costIn)) / $totalQty);
+    }
+
+    /** Pratinjau HPP baru tanpa menyimpan – untuk /restocks/preview. */
+    public function previewRestockCost(Product $product, float $qtyIn, float $costIn): array
+    {
+        $newCost = $this->calculateWeightedAverage($product->stock_qty, $product->current_cost, $qtyIn, $costIn);
 
         return [
-            'method'       => $method,
+            'method'       => $this->getMethod(),
+            'unit'         => $product->unit,
+            'unit_cost'    => self::roundCost($costIn),
             'cost_before'  => $product->current_cost,
             'cost_after'   => $newCost,
             'stock_before' => $product->stock_qty,
             'stock_after'  => $product->stock_qty + $qtyIn,
+            'qty_after'    => $product->stock_qty + $qtyIn,
         ];
     }
 
     /**
-     * Consume stock for a sale using FIFO method.
-     * Returns the total COGS for the given qty consumed.
-     *
-     * @param Product $product  (must already be locked with lockForUpdate)
-     * @param float   $qtyNeeded
-     * @return int    total COGS (rupiah)
+     * Konsumsi batch FIFO (terlama dulu; tanggal sama → urutan masuk/id, DEF-27).
+     * Mengembalikan nilai HPP (desimal) untuk qty yang dikonsumsi.
+     * Bila batch habis (stok minus), sisa qty dinilai dengan harga batch terakhir.
      */
-    public function consumeFifo(Product $product, float $qtyNeeded): int
+    public function consumeFifo(Product $product, float $qtyNeeded): float
     {
-        $totalCogs   = 0;
-        $remaining   = $qtyNeeded;
+        $totalCogs = 0.0;
+        $remaining = $qtyNeeded;
 
         $batches = StockBatch::where('product_id', $product->id)
             ->where('qty_remaining', '>', 0)
             ->orderBy('received_at')
+            ->orderBy('id') // tie-breaker: restock pada detik/tanggal yang sama tetap urut masuk (DEF-27)
             ->lockForUpdate()
             ->get();
 
         foreach ($batches as $batch) {
-            if ($remaining <= 0) {
+            if ($remaining <= 0.0000001) {
                 break;
             }
-
             $take = min($remaining, $batch->qty_remaining);
-            $totalCogs += (int) round($take * $batch->unit_cost);
-
-            $batch->qty_remaining -= $take;
+            $totalCogs += $take * $batch->unit_cost;
+            $batch->qty_remaining = round($batch->qty_remaining - $take, 3);
             $batch->save();
-
             $remaining -= $take;
         }
 
-        // Edge case: batches exhausted but still remaining quantity needed
-        if ($remaining > 0) {
-            // Use last known cost and log as adjustment
+        if ($remaining > 0.0000001) {
             $lastBatch = StockBatch::where('product_id', $product->id)
-                ->orderByDesc('received_at')
-                ->first();
-            $lastCost  = $lastBatch ? $lastBatch->unit_cost : $product->current_cost;
-            $totalCogs += (int) round($remaining * $lastCost);
+                ->orderByDesc('received_at')->orderByDesc('id')->first();
+            $lastCost = $lastBatch ? $lastBatch->unit_cost : $product->current_cost;
+            $totalCogs += $remaining * $lastCost;
         }
 
         return $totalCogs;
     }
 
-    /**
-     * Recalculate current_cost from remaining FIFO batches (weighted average of remaining).
-     * Called after each FIFO sale to keep current_cost accurate for asset valuation.
-     */
-    public function recalcCurrentCostFromBatches(Product $product): int
+    /** HPP berjalan = rata-rata tertimbang sisa batch FIFO (untuk nilai aset). */
+    public function recalcCurrentCostFromBatches(Product $product): float
     {
-        $batches = StockBatch::where('product_id', $product->id)
-            ->where('qty_remaining', '>', 0)
-            ->get();
-
-        if ($batches->isEmpty()) {
-            return $product->current_cost; // keep last known cost
+        $batches = StockBatch::where('product_id', $product->id)->where('qty_remaining', '>', 0)->get();
+        $totalQty = $batches->sum('qty_remaining');
+        if ($totalQty <= 0) {
+            return $product->current_cost;
         }
-
-        $totalValue = $batches->sum(fn($b) => $b->qty_remaining * $b->unit_cost);
-        $totalQty   = $batches->sum('qty_remaining');
-
-        return $totalQty > 0 ? (int) round($totalValue / $totalQty) : $product->current_cost;
+        return self::roundCost($batches->sum(fn($b) => $b->qty_remaining * $b->unit_cost) / $totalQty);
     }
 }

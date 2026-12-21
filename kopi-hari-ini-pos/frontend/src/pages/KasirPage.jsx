@@ -1,202 +1,315 @@
-import React, { useState, useCallback } from 'react'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Search, Plus, Minus, Trash2, ShoppingCart, Printer, Wifi, WifiOff, RefreshCw } from 'lucide-react'
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  Search, Plus, Minus, Trash2, ShoppingCart, Wifi, WifiOff,
+  RefreshCw, Clock, AlertCircle, PlusCircle
+} from 'lucide-react'
 import api from '../lib/api'
-import { fmt, fmtQty, stockStatus } from '../lib/fmt'
+import { fmt, fmtDateTime, stockStatus } from '../lib/fmt'
+import { useAuthStore } from '../store/auth'
 import { useNetworkStore } from '../store/network'
+import { useCartStore, unitPrice, cartSubtotal, remainingPortions } from '../store/cart'
 import { useToast } from '../components/ui/Toast'
-import { cacheProducts, getCachedProducts, queueOfflineTransaction, getPendingTransactions, removePendingTransaction } from '../lib/db'
+import {
+  cacheProducts,
+  getCachedProducts,
+  cacheSettings,
+  getCachedSetting,
+  getPendingTransactions,
+  retryQueueItem,
+  discardQueueItem,
+} from '../lib/db'
 import Modal from '../components/ui/Modal'
-import { v4 as uuidv4 } from 'uuid'
-
-const PAYMENT_METHODS = [
-  { id: 'tunai', label: 'Tunai' },
-  { id: 'qris',  label: 'QRIS' },
-  { id: 'kartu', label: 'Kartu' },
-]
+import { ErrorState } from '../components/ui/States'
 
 export default function KasirPage() {
-  const qc        = useQueryClient()
-  const toast     = useToast()
-  const { isOnline, refreshPendingCount, pendingCount } = useNetworkStore()
+  const navigate = useNavigate()
+  const qc = useQueryClient()
+  const toast = useToast()
+  const { user } = useAuthStore()
+  const { isOnline, pendingCount, offlineSince, isSyncing, syncQueue, refreshPendingCount } = useNetworkStore()
+  const {
+    items: cart,
+    tableLabel,
+    taxPercent,
+    setTableLabel,
+    setTaxPercent,
+    addItem,
+    updateQty,
+    removeItem,
+    setAddons,
+    clearCart,
+  } = useCartStore()
+  const [addonLineKey, setAddonLineKey] = useState(null)
 
-  const [search, setSearch]           = useState('')
+  const [rawSearch, setRawSearch] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
   const [activeCategory, setCategory] = useState('all')
-  const [cart, setCart]               = useState([])
-  const [payMethod, setPayMethod]     = useState('tunai')
-  const [paidAmount, setPaidAmount]   = useState('')
-  const [tableLabel, setTableLabel]   = useState('')
-  const [receiptOpen, setReceiptOpen] = useState(false)
-  const [lastTx, setLastTx]           = useState(null)
+  const [queueModalOpen, setQueueModalOpen] = useState(false)
+  const [queueItems, setQueueItems] = useState([])
+  const [shiftClock, setShiftClock] = useState(() =>
+    new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
+  )
 
-  // Fetch products
-  const { data: products = [], isLoading } = useQuery({
-    queryKey: ['pos-products'],
+  // Barcode scanner detection (< 30ms between consecutive keystrokes ending with Enter)
+  const scanBufferRef = useRef({ chars: '', lastTime: 0 })
+
+  // Update shift clock every 30s
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setShiftClock(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }))
+    }, 30000)
+    return () => clearInterval(timer)
+  }, [])
+
+  // Local search debounce (150ms)
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(rawSearch.trim().toLowerCase()), 150)
+    return () => clearTimeout(t)
+  }, [rawSearch])
+
+  // Load settings for tax_percent (cached in IndexedDB for offline)
+  useEffect(() => {
+    let active = true
+    if (isOnline) {
+      api.get('/settings')
+        .then(async (res) => {
+          const settings = res.data.data ?? {}
+          await cacheSettings(settings)
+          if (active && settings.tax_percent !== undefined) {
+            setTaxPercent(Number(settings.tax_percent))
+          }
+        })
+        .catch(async () => {
+          const cached = await getCachedSetting('tax_percent', 10)
+          if (active) setTaxPercent(Number(cached))
+        })
+    } else {
+      getCachedSetting('tax_percent', 10).then((val) => {
+        if (active) setTaxPercent(Number(val))
+      })
+    }
+    return () => { active = false }
+  }, [isOnline, setTaxPercent])
+
+  // Fetch POS products (refresh every 5 minutes when online; fallback to IndexedDB when offline)
+  const {
+    data: products = [],
+    isLoading,
+    isError,
+    refetch,
+  } = useQuery({
+    queryKey: ['pos-products', isOnline],
     queryFn: async () => {
-      if (!isOnline) return getCachedProducts()
-      const res = await api.get('/products/pos')
-      const prods = res.data.data ?? []
-      await cacheProducts(prods)
-      return prods
+      if (!isOnline) {
+        return getCachedProducts()
+      }
+      try {
+        const res = await api.get('/products/pos')
+        const prods = res.data.data ?? []
+        await cacheProducts(prods)
+        return prods
+      } catch (err) {
+        const cached = await getCachedProducts()
+        if (cached.length > 0) return cached
+        throw err
+      }
     },
     staleTime: 1000 * 60 * 5,
+    refetchInterval: isOnline ? 1000 * 60 * 5 : false,
   })
 
   // Fetch categories
   const { data: categories = [] } = useQuery({
     queryKey: ['categories'],
-    queryFn: () => api.get('/categories').then(r => r.data.data ?? []),
+    queryFn: async () => {
+      try {
+        const res = await api.get('/categories')
+        return res.data.data ?? []
+      } catch {
+        // Fallback categories derived from cached products
+        const map = new Map()
+        products.forEach((p) => {
+          if (p.category_id && p.category_name) {
+            map.set(p.category_id, { id: p.category_id, name: p.category_name })
+          }
+        })
+        return Array.from(map.values())
+      }
+    },
     staleTime: Infinity,
   })
 
-  // Filter products
-  const filtered = products.filter((p) => {
-    const matchCat    = activeCategory === 'all' || p.category_id === activeCategory
-    const matchSearch = !search || p.name.toLowerCase().includes(search.toLowerCase()) || p.sku.includes(search)
-    return matchCat && matchSearch && p.is_active
-  })
+  // Daftar kasir berisi menu & add-on; grid hanya menampilkan menu
+  const menus = useMemo(() => products.filter((p) => (p.type ?? 'menu') === 'menu'), [products])
+  const addons = useMemo(() => products.filter((p) => p.type === 'addon'), [products])
 
-  // Cart logic
-  const addToCart = useCallback((product) => {
-    if (parseFloat(product.stock_qty) <= 0) {
-      toast('Stok produk ini habis', 'warning')
+  const handleAddProduct = useCallback((product) => {
+    const res = addItem(product)
+    if (!res.ok && res.reason) toast(res.reason, 'warning')
+  }, [addItem, toast])
+
+  // Barcode scanner listener: rapid typing (< 30ms/char) followed by Enter
+  const handleSearchKeyDown = (e) => {
+    const now = performance.now()
+    const buf = scanBufferRef.current
+
+    if (e.key === 'Enter') {
+      const candidate = (rawSearch || buf.chars).trim().toUpperCase()
+      if (candidate) {
+        const match = menus.find((p) => p.sku.toUpperCase() === candidate)
+        if (match) {
+          e.preventDefault()
+          handleAddProduct(match)
+          setRawSearch('')
+          setDebouncedSearch('')
+          toast(`${match.name} ditambahkan lewat pemindai`, 'success')
+        }
+      }
+      scanBufferRef.current = { chars: '', lastTime: 0 }
       return
     }
-    setCart((prev) => {
-      const existing = prev.find((i) => i.product.id === product.id)
-      if (existing) {
-        const newQty = existing.qty + 1
-        if (newQty > parseFloat(product.stock_qty)) {
-          toast('Stok tidak mencukupi', 'warning')
-          return prev
-        }
-        return prev.map((i) => i.product.id === product.id ? { ...i, qty: newQty } : i)
-      }
-      return [...prev, { product, qty: 1 }]
-    })
-  }, [toast])
 
-  const updateQty = (productId, delta) => {
-    setCart((prev) =>
-      prev
-        .map((i) => i.product.id === productId ? { ...i, qty: i.qty + delta } : i)
-        .filter((i) => i.qty > 0)
-    )
-  }
-
-  const removeFromCart = (productId) => setCart((prev) => prev.filter((i) => i.product.id !== productId))
-  const clearCart = () => { setCart([]); setPaidAmount(''); setTableLabel('') }
-
-  // Totals
-  const subtotal   = cart.reduce((s, i) => s + i.product.selling_price * i.qty, 0)
-  const taxAmount  = Math.round(subtotal * 0.1)
-  const total      = subtotal + taxAmount
-  const change     = payMethod === 'tunai' ? Math.max(0, parseInt(paidAmount || 0) - total) : 0
-  const paidEnough = payMethod !== 'tunai' || parseInt(paidAmount || 0) >= total
-
-  // Checkout
-  const checkoutMutation = useMutation({
-    mutationFn: async (payload) => {
-      if (!isOnline) {
-        await queueOfflineTransaction({ ...payload, is_offline: true })
-        await refreshPendingCount()
-        return { offline: true }
-      }
-      const res = await api.post('/transactions', payload)
-      return res.data.data
-    },
-    onSuccess: (data) => {
-      if (data.offline) {
-        toast('Transaksi disimpan offline. Akan disinkron saat online.', 'warning')
-        setLastTx({ invoice_no: 'OFFLINE-' + Date.now(), total, items: [...cart] })
+    if (e.key.length === 1) {
+      if (now - buf.lastTime < 30) {
+        buf.chars += e.key
       } else {
-        toast('Transaksi berhasil!', 'success')
-        setLastTx(data)
+        buf.chars = e.key
       }
-      setReceiptOpen(true)
-      qc.invalidateQueries(['pos-products'])
-      clearCart()
-    },
-    onError: (err) => {
-      const msg = err?.response?.data?.message ?? 'Gagal memproses transaksi'
-      toast(msg, 'error')
-    },
-  })
-
-  const handleCheckout = () => {
-    if (!cart.length) return
-    if (!paidEnough) { toast('Uang diterima kurang dari total', 'warning'); return }
-    checkoutMutation.mutate({
-      client_uuid:    uuidv4(),
-      payment_method: payMethod,
-      paid_amount:    payMethod === 'tunai' ? parseInt(paidAmount) : total,
-      table_label:    tableLabel || null,
-      items: cart.map((i) => ({ product_id: i.product.id, qty: i.qty })),
-    })
+      buf.lastTime = now
+    }
   }
 
-  // Sync pending offline transactions
-  const syncMutation = useMutation({
-    mutationFn: async () => {
-      const pending = await getPendingTransactions()
-      if (!pending.length) return []
-      const res = await api.post('/transactions/sync', { transactions: pending })
-      for (const result of res.data.data ?? []) {
-        if (result.status === 'accepted' || result.status === 'duplicate') {
-          const tx = pending.find(p => p.client_uuid === result.client_uuid)
-          if (tx) await removePendingTransaction(tx.id)
-        }
+  // Local filtering (< 1ms)
+  const filtered = useMemo(() => {
+    return menus.filter((p) => {
+      const matchCat = activeCategory === 'all' || Number(p.category_id) === Number(activeCategory)
+      const matchSearch =
+        !debouncedSearch ||
+        p.name.toLowerCase().includes(debouncedSearch) ||
+        p.sku.toLowerCase().includes(debouncedSearch)
+      return matchCat && matchSearch && Boolean(p.is_active)
+    })
+  }, [menus, activeCategory, debouncedSearch])
+
+  const subtotal = cartSubtotal(cart)
+  const taxAmount = Math.round((subtotal * taxPercent) / 100)
+  const total = subtotal + taxAmount
+  const totalItemsCount = cart.reduce((s, i) => s + i.qty, 0)
+
+  const openQueueModal = async () => {
+    const list = await getPendingTransactions()
+    setQueueItems(list)
+    setQueueModalOpen(true)
+  }
+
+  const handleRetryItem = async (id) => {
+    await retryQueueItem(id)
+    setQueueItems(await getPendingTransactions())
+  }
+
+  const handleDiscardItem = async (tx) => {
+    const reason = window.prompt(
+      `Batalkan transaksi offline ${tx.temp_invoice_no} senilai ${fmt(tx.estimated_total)}?\n` +
+      'Transaksi tidak akan tercatat di server. Tuliskan alasan (wajib), mis. "uang dikembalikan ke pelanggan":'
+    )
+    if (!reason || !reason.trim()) return
+    await discardQueueItem(tx.id, reason.trim(), user?.name)
+    setQueueItems(await getPendingTransactions())
+    await refreshPendingCount()
+    toast(`${tx.temp_invoice_no} dibatalkan dan dicatat di log perangkat`, 'warning')
+  }
+
+  const handleManualSync = async () => {
+    try {
+      const { accepted, failed } = await syncQueue({ includeFailed: true })
+      const updated = await getPendingTransactions()
+      setQueueItems(updated)
+      qc.invalidateQueries({ queryKey: ['pos-products'] })
+      if (accepted > 0) {
+        toast(`${accepted} transaksi berhasil tersinkron`, 'success')
       }
-      await refreshPendingCount()
-      return res.data.data
-    },
-    onSuccess: (results) => {
-      const accepted = results.filter(r => r.status === 'accepted').length
-      toast(`${accepted} transaksi offline berhasil disinkron`, 'success')
-      qc.invalidateQueries(['pos-products'])
-    },
-    onError: () => toast('Gagal sinkronisasi', 'error'),
-  })
+      if (failed > 0) {
+        toast(`${failed} transaksi gagal disinkron. Periksa alasan di daftar antrean.`, 'error')
+      }
+    } catch {
+      toast('Gagal menyinkronkan transaksi offline', 'error')
+    }
+  }
 
   return (
-    <div className="flex gap-6 h-full" style={{ minHeight: 'calc(100vh - 64px)' }}>
-      {/* ─── LEFT: Product grid ─── */}
-      <div className="flex-1 flex flex-col gap-4">
-        <div className="page-header mb-0">
-          <h1 className="page-title">Kasir</h1>
-          <div className="flex items-center gap-3">
-            {isOnline ? (
-              <span className="conn-online"><Wifi size={14} /> Online</span>
-            ) : (
-              <span className="conn-offline"><WifiOff size={14} /> Offline</span>
-            )}
-            {isOnline && pendingCount > 0 && (
-              <button
-                onClick={() => syncMutation.mutate()}
-                disabled={syncMutation.isPending}
-                className="btn btn-secondary btn-sm gap-1.5"
-              >
-                <RefreshCw size={14} className={syncMutation.isPending ? 'animate-spin' : ''} />
-                Sinkron ({pendingCount})
-              </button>
-            )}
+    <div className="flex flex-col gap-4 pb-24 md:pb-0">
+      {/* Top POS bar */}
+      <div className="card px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-4">
+          <div>
+            <h1 className="font-display font-bold text-ink" style={{ fontSize: 22 }}>
+              Layar Kasir
+            </h1>
+          </div>
+          <div className="text-xs text-ink-70 flex items-center gap-3 border-l border-line pl-4">
+            <span>Kasir: <strong className="text-ink">{user?.name}</strong></span>
+            <span className="flex items-center gap-1 tabular">
+              <Clock size={13} aria-hidden="true" />
+              Shift {shiftClock} WIB
+            </span>
           </div>
         </div>
 
-        {/* Search + filters */}
-        <div className="flex gap-3 flex-wrap">
-          <div className="relative flex-1 min-w-48">
-            <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-ink-45" />
-            <input
-              type="search"
-              className="form-input pl-9"
-              placeholder="Cari produk atau SKU…"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </div>
-          <div className="flex gap-2 flex-wrap">
+        <div className="flex items-center gap-2">
+          {isOnline ? (
+            <span className="conn-online bg-laba-10 px-3 py-1.5 rounded-pill">
+              <Wifi size={14} aria-hidden="true" />
+              Online · tersinkron
+            </span>
+          ) : (
+            <span className="conn-offline bg-offline-10 px-3 py-1.5 rounded-pill">
+              <WifiOff size={14} aria-hidden="true" />
+              Offline · {pendingCount} transaksi tertahan
+            </span>
+          )}
+
+          {(pendingCount > 0 || !isOnline) && (
             <button
+              type="button"
+              onClick={openQueueModal}
+              className="btn btn-secondary btn-sm gap-1.5"
+            >
+              <RefreshCw size={14} className={isSyncing ? 'animate-spin' : ''} aria-hidden="true" />
+              Antrean ({pendingCount})
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Main split POS area */}
+      <div className="flex flex-col lg:flex-row gap-6 items-start">
+        {/* LEFT: Search, Categories, Product Grid */}
+        <div className="flex-1 w-full flex flex-col gap-4">
+          <div>
+            <label htmlFor="pos-search" className="sr-only">Cari nama produk atau pindai barcode</label>
+            <div className="relative">
+              <Search size={18} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-ink-45" aria-hidden="true" />
+              <input
+                id="pos-search"
+                type="search"
+                className="form-input pl-10 h-12 text-base"
+                placeholder="Cari nama produk atau pindai barcode..."
+                value={rawSearch}
+                onChange={(e) => setRawSearch(e.target.value)}
+                onKeyDown={handleSearchKeyDown}
+                autoFocus
+              />
+            </div>
+          </div>
+
+          {/* Category chips */}
+          <div className="flex gap-2 flex-wrap" role="tablist" aria-label="Kategori produk">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeCategory === 'all'}
               className={`chip ${activeCategory === 'all' ? 'active' : ''}`}
               onClick={() => setCategory('all')}
             >
@@ -205,259 +318,398 @@ export default function KasirPage() {
             {categories.map((c) => (
               <button
                 key={c.id}
-                className={`chip ${activeCategory === c.id ? 'active' : ''}`}
+                type="button"
+                role="tab"
+                aria-selected={Number(activeCategory) === Number(c.id)}
+                className={`chip ${Number(activeCategory) === Number(c.id) ? 'active' : ''}`}
                 onClick={() => setCategory(c.id)}
               >
                 {c.name}
               </button>
             ))}
           </div>
-        </div>
 
-        {/* Product grid */}
-        <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))' }}>
-          {isLoading ? (
-            Array.from({ length: 12 }).map((_, i) => (
-              <div key={i} className="card p-4 flex flex-col gap-2">
-                <div className="skeleton h-3 w-3/4 rounded" />
-                <div className="skeleton h-5 w-1/2 rounded" />
-              </div>
-            ))
-          ) : filtered.length === 0 ? (
-            <div className="col-span-full py-12 text-center text-ink-45">
-              <ShoppingCart size={32} className="mx-auto mb-2 text-line" />
-              <p className="text-sm">Produk tidak ditemukan</p>
+          {/* Product grid: 2 columns on mobile, 3 on tablet, 4 on desktop */}
+          {isError ? (
+            <div className="card p-6">
+              <ErrorState
+                message="Gagal memuat daftar produk kasir. Periksa koneksi server."
+                onRetry={() => refetch()}
+              />
             </div>
           ) : (
-            filtered.map((p) => {
-              const { label, cls } = stockStatus(p)
-              const inCart = cart.find((i) => i.product.id === p.id)
-              return (
-                <button
-                  key={p.id}
-                  onClick={() => addToCart(p)}
-                  disabled={parseFloat(p.stock_qty) <= 0}
-                  className={`card-hover p-4 text-left flex flex-col gap-1.5 transition-all active:scale-95
-                    ${parseFloat(p.stock_qty) <= 0 ? 'opacity-50 cursor-not-allowed' : ''}
-                    ${inCart ? 'ring-2 ring-kopi' : ''}
-                  `}
-                >
-                  <span className={`badge ${cls} self-start`}>{label}</span>
-                  <p className="font-semibold text-ink leading-tight text-sm line-clamp-2">{p.name}</p>
-                  <p className="font-display font-bold text-kopi tabular" style={{ fontSize: 15 }}>
-                    {fmt(p.selling_price)}
-                  </p>
-                  {inCart && (
-                    <span className="badge badge-locked self-end">×{inCart.qty}</span>
-                  )}
-                </button>
-              )
-            })
-          )}
-        </div>
-      </div>
+            <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3">
+              {isLoading ? (
+                Array.from({ length: 12 }).map((_, i) => (
+                  <div key={i} className="card p-4 flex flex-col gap-2">
+                    <div className="skeleton h-4 w-3/4 rounded" />
+                    <div className="skeleton h-5 w-1/2 rounded" />
+                  </div>
+                ))
+              ) : filtered.length === 0 ? (
+                <div className="col-span-full card py-12 text-center text-ink-70">
+                  <ShoppingCart size={32} className="mx-auto mb-2 text-line" aria-hidden="true" />
+                  <p className="text-sm font-medium">Produk tidak ditemukan</p>
+                  <p className="text-xs text-ink-45 mt-1">Ubah kata kunci pencarian atau pilih kategori lain.</p>
+                </div>
+              ) : (
+                filtered.map((p) => {
+                  const left = remainingPortions(p, [], cart)
+                  const base = stockStatus(p)
+                  const isOut = base.blocked || left === 0
+                  const status = left === null || base.blocked ? base
+                    : left === 0 ? { label: 'Maksimal', cls: 'badge-habis', blocked: true }
+                    : left <= 5 ? { label: `Sisa ${left} porsi`, cls: 'badge-menipis', blocked: false }
+                    : base
+                  const inCartQty = cart.filter((i) => i.product.id === p.id).reduce((s, i) => s + i.qty, 0)
+                  const inCart = inCartQty > 0 ? { qty: inCartQty } : null
 
-      {/* ─── RIGHT: Cart ─── */}
-      <div className="w-80 flex flex-col gap-4 flex-shrink-0">
-        <div className="card flex flex-col flex-1" style={{ minHeight: 500 }}>
-          {/* Cart header */}
-          <div className="px-5 py-4 border-b border-line flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <ShoppingCart size={18} className="text-kopi" />
-              <span className="font-semibold text-ink">Keranjang</span>
-              {cart.length > 0 && (
-                <span className="badge badge-locked">{cart.length}</span>
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => handleAddProduct(p)}
+                      disabled={isOut}
+                      className={`card p-4 text-left flex flex-col justify-between gap-2 min-h-[104px] transition-all
+                        ${isOut ? 'opacity-50 cursor-not-allowed bg-surface-2' : 'hover:shadow-card-hover hover:border-kopi/50 active:scale-[0.98]'}
+                        ${inCart ? 'ring-2 ring-kopi' : ''}
+                      `}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="font-semibold text-ink leading-snug text-sm line-clamp-2 min-w-0 flex-1">{p.name}</p>
+                        {inCart && (
+                          <span className="badge badge-locked flex-shrink-0">×{inCart.qty}</span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 mt-auto">
+                        <p className="font-display font-bold text-kopi tabular" style={{ fontSize: 15 }}>
+                          {fmt(p.selling_price)}
+                        </p>
+                        {(p.stock_status !== 'aman' || status !== base) && (
+                          <span className={`badge ${status.cls} max-w-full truncate`} title={status.label}>{status.label}</span>
+                        )}
+                      </div>
+                    </button>
+                  )
+                })
               )}
             </div>
-            {cart.length > 0 && (
-              <button onClick={clearCart} className="text-ink-45 hover:text-kritis transition-colors">
-                <Trash2 size={16} />
-              </button>
-            )}
-          </div>
+          )}
+        </div>
 
-          {/* Cart items */}
-          <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-2">
-            {cart.length === 0 ? (
-              <div className="flex flex-col items-center justify-center h-full text-center py-8 gap-2">
-                <ShoppingCart size={32} className="text-line" />
-                <p className="text-ink-45 text-sm">Pilih produk untuk ditambahkan</p>
-              </div>
-            ) : (
-              cart.map((item) => (
-                <div key={item.product.id} className="flex items-center gap-3 py-2 border-b border-line/50">
-                  <div className="flex-1 min-w-0">
-                    <p className="font-medium text-ink text-sm truncate">{item.product.name}</p>
-                    <p className="text-ink-45 text-xs tabular">{fmt(item.product.selling_price)} × {item.qty}</p>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      onClick={() => updateQty(item.product.id, -1)}
-                      className="w-7 h-7 rounded-full bg-ground flex items-center justify-center text-ink-70 hover:bg-line transition-colors"
-                    >
-                      <Minus size={13} />
-                    </button>
-                    <span className="w-6 text-center font-semibold text-sm tabular">{item.qty}</span>
-                    <button
-                      onClick={() => updateQty(item.product.id, 1)}
-                      className="w-7 h-7 rounded-full bg-ground flex items-center justify-center text-ink-70 hover:bg-line transition-colors"
-                    >
-                      <Plus size={13} />
-                    </button>
-                    <button
-                      onClick={() => removeFromCart(item.product.id)}
-                      className="w-7 h-7 flex items-center justify-center text-ink-45 hover:text-kritis transition-colors ml-1"
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
+        {/* RIGHT: Desktop/Tablet Order Panel */}
+        <aside className="hidden md:flex w-full lg:w-96 flex-col flex-shrink-0">
+          <div className="card flex flex-col" style={{ minHeight: 520 }}>
+            <div className="px-5 py-4 border-b border-line flex items-center justify-between">
+              <div>
+                <div className="flex items-center gap-2">
+                  <ShoppingCart size={18} className="text-kopi" aria-hidden="true" />
+                  <h2 className="font-display font-semibold text-ink text-base">Pesanan</h2>
+                  {cart.length > 0 && (
+                    <span className="badge badge-locked">{totalItemsCount} item</span>
+                  )}
                 </div>
-              ))
-            )}
-          </div>
+                <p className="text-ink-45 text-xs mt-0.5">
+                  {tableLabel ? tableLabel : 'Tanpa nomor meja'} · Draft kasir
+                </p>
+              </div>
+              {cart.length > 0 && (
+                <button
+                  type="button"
+                  onClick={clearCart}
+                  className="w-11 h-11 flex items-center justify-center rounded-control text-ink-70 hover:text-kritis hover:bg-kritis-10 transition-colors"
+                  aria-label="Kosongkan keranjang"
+                >
+                  <Trash2 size={16} aria-hidden="true" />
+                </button>
+              )}
+            </div>
 
-          {/* Cart summary + checkout */}
-          {cart.length > 0 && (
+            {/* Cart item list */}
+            <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-2 max-h-[340px]">
+              {cart.length === 0 ? (
+                <div className="flex flex-col items-center justify-center h-full text-center py-10 gap-2">
+                  <ShoppingCart size={32} className="text-line" aria-hidden="true" />
+                  <p className="text-ink-70 text-sm">Keranjang masih kosong</p>
+                  <p className="text-ink-45 text-xs">Ketuk kartu produk di kiri untuk menambahkan.</p>
+                </div>
+              ) : (
+                cart.map((item) => (
+                  <div key={item.key} className="flex items-center gap-2 py-2 border-b border-line/60">
+                    <div className="flex-1 min-w-0">
+                      <p className="font-medium text-ink text-sm truncate">{item.product.name}</p>
+                      {item.addons.length > 0 && (
+                        <p className="text-xs text-kopi truncate">+ {item.addons.map((a) => a.name).join(', ')}</p>
+                      )}
+                      <p className="text-ink-45 text-xs tabular">
+                        {fmt(unitPrice(item))} × {item.qty}
+                      </p>
+                      {addons.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setAddonLineKey(item.key)}
+                          className="text-xs text-kopi font-semibold inline-flex items-center gap-1 mt-0.5 hover:underline"
+                          aria-label={`Atur add-on ${item.product.name}`}
+                        >
+                          <PlusCircle size={12} aria-hidden="true" /> Add-on
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => updateQty(item.key, -1)}
+                        className="w-11 h-11 rounded-control bg-ground flex items-center justify-center text-ink-70 hover:bg-line transition-colors"
+                        aria-label={`Kurangi jumlah ${item.product.name}`}
+                      >
+                        <Minus size={14} aria-hidden="true" />
+                      </button>
+                      <span className="w-7 text-center font-semibold text-sm tabular">{item.qty}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const res = updateQty(item.key, 1)
+                          if (!res.ok && res.reason) toast(res.reason, 'warning')
+                        }}
+                        disabled={remainingPortions(item.product, item.addons, cart) === 0}
+                        title={remainingPortions(item.product, item.addons, cart) === 0 ? 'Stok bahan tidak cukup untuk menambah porsi' : undefined}
+                        className="w-11 h-11 rounded-control bg-ground flex items-center justify-center text-ink-70 hover:bg-line transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                        aria-label={`Tambah jumlah ${item.product.name}`}
+                      >
+                        <Plus size={14} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeItem(item.key)}
+                        className="w-11 h-11 flex items-center justify-center rounded-control text-ink-45 hover:text-kritis hover:bg-kritis-10 transition-colors"
+                        aria-label={`Hapus ${item.product.name}`}
+                      >
+                        <Trash2 size={14} aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            {/* Order summary & proceed */}
             <div className="p-4 border-t border-line flex flex-col gap-3">
-              {/* Table label */}
-              <input
-                type="text"
-                className="form-input"
-                placeholder="Label meja (opsional)"
-                value={tableLabel}
-                onChange={(e) => setTableLabel(e.target.value)}
-                style={{ height: 38 }}
-              />
+              <div>
+                <label htmlFor="table-label" className="form-label">Label Meja</label>
+                <input
+                  id="table-label"
+                  type="text"
+                  className="form-input"
+                  placeholder="Contoh: Meja 3"
+                  value={tableLabel}
+                  onChange={(e) => setTableLabel(e.target.value)}
+                />
+              </div>
 
-              {/* Totals */}
               <div className="flex flex-col gap-1 text-sm">
                 <div className="flex justify-between text-ink-70">
                   <span>Subtotal</span>
                   <span className="tabular">{fmt(subtotal)}</span>
                 </div>
                 <div className="flex justify-between text-ink-70">
-                  <span>Pajak (10%)</span>
+                  <span>Pajak ({taxPercent}%)</span>
                   <span className="tabular">{fmt(taxAmount)}</span>
                 </div>
-                <div className="flex justify-between font-bold text-ink text-base border-t border-line pt-1 mt-1">
+                <div className="flex justify-between font-bold text-ink text-base border-t border-line pt-2 mt-1">
                   <span>Total</span>
                   <span className="tabular font-display">{fmt(total)}</span>
                 </div>
               </div>
 
-              {/* Payment method */}
-              <div className="flex gap-2">
-                {PAYMENT_METHODS.map((m) => (
-                  <button
-                    key={m.id}
-                    onClick={() => setPayMethod(m.id)}
-                    className={`flex-1 py-1.5 rounded-control border text-sm font-semibold transition-all ${
-                      payMethod === m.id
-                        ? 'bg-kopi text-white border-kopi'
-                        : 'border-line text-ink-70 hover:border-kopi hover:text-kopi'
-                    }`}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-
-              {/* Paid amount (only for tunai) */}
-              {payMethod === 'tunai' && (
-                <div>
-                  <input
-                    type="number"
-                    className="form-input"
-                    placeholder="Uang diterima"
-                    value={paidAmount}
-                    onChange={(e) => setPaidAmount(e.target.value)}
-                    style={{ height: 42 }}
-                  />
-                  {paidAmount && parseInt(paidAmount) >= total && (
-                    <p className="text-laba text-sm font-semibold mt-1 tabular">
-                      Kembalian: {fmt(change)}
-                    </p>
-                  )}
-                </div>
-              )}
-
               <button
-                onClick={handleCheckout}
-                disabled={checkoutMutation.isPending || !paidEnough}
-                className="btn btn-primary btn-lg"
+                type="button"
+                disabled={cart.length === 0}
+                onClick={() => navigate('/kasir/bayar')}
+                className="btn btn-primary btn-lg w-full"
               >
-                {checkoutMutation.isPending ? (
-                  <>
-                    <span className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />
-                    Memproses…
-                  </>
-                ) : (
-                  <>
-                    <ShoppingCart size={16} />
-                    Bayar {fmt(total)}
-                  </>
-                )}
+                Lanjut Bayar →
               </button>
+              <p className="text-center text-ink-45 text-xs">
+                Stok bahan terpotong otomatis sesuai resep setelah pembayaran
+              </p>
             </div>
-          )}
-        </div>
+          </div>
+        </aside>
       </div>
 
-      {/* ─── Receipt Modal ─── */}
-      <Modal open={receiptOpen} onClose={() => setReceiptOpen(false)} title="Struk Pembayaran" size="sm">
-        {lastTx && <ReceiptView tx={lastTx} cart={lastTx.items ?? []} onClose={() => setReceiptOpen(false)} />}
+      {/* Mobile sticky bottom order bar */}
+      {cart.length > 0 && (
+        <div className="md:hidden fixed bottom-0 inset-x-0 bg-surface border-t border-line px-4 py-3 z-20 flex items-center justify-between gap-3 shadow-modal">
+          <div>
+            <p className="text-xs text-ink-70 font-semibold">{totalItemsCount} item di pesanan</p>
+            <p className="font-display font-bold text-ink text-lg tabular">{fmt(total)}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate('/kasir/bayar')}
+            className="btn btn-primary px-6"
+          >
+            Bayar {fmt(total)}
+          </button>
+        </div>
+      )}
+
+      <AddonModal
+        line={cart.find((l) => l.key === addonLineKey) || null}
+        addons={addons}
+        onClose={() => setAddonLineKey(null)}
+        onSave={(key, selected) => {
+          const res = setAddons(key, selected)
+          if (!res.ok && res.reason) {
+            toast(res.reason, 'warning')
+            return
+          }
+          setAddonLineKey(null)
+        }}
+      />
+
+      {/* Offline Queue Modal */}
+      <Modal
+        open={queueModalOpen}
+        onClose={() => setQueueModalOpen(false)}
+        title="Antrean Transaksi Offline"
+        size="lg"
+      >
+        <div className="flex flex-col gap-5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="card p-4 bg-offline-10 border-offline/20">
+              <p className="stat-card-label text-offline">Menunggu Sinkron</p>
+              <p className="stat-card-value text-offline mt-1">{queueItems.length}</p>
+            </div>
+            <div className="card p-4">
+              <p className="stat-card-label">Nilai Tertahan</p>
+              <p className="stat-card-value text-ink mt-1">
+                {fmt(queueItems.reduce((sum, tx) => sum + (tx.estimated_total || 0), 0))}
+              </p>
+            </div>
+            <div className="card p-4">
+              <p className="stat-card-label">Mulai Offline</p>
+              <p className="font-display font-bold text-ink mt-1 text-base">
+                {offlineSince ? fmtDateTime(offlineSince) : '-'}
+              </p>
+            </div>
+          </div>
+
+          <div className="table-wrapper">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>ID Sementara</th>
+                  <th>Waktu</th>
+                  <th className="text-right">Total</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {queueItems.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="text-center text-ink-45 py-8">
+                      Tidak ada transaksi tertahan di perangkat ini.
+                    </td>
+                  </tr>
+                ) : (
+                  queueItems.map((tx) => (
+                    <tr key={tx.id}>
+                      <td className="font-mono text-xs text-ink">{tx.temp_invoice_no}</td>
+                      <td className="text-sm text-ink-70">{fmtDateTime(tx.occurred_at)}</td>
+                      <td className="text-right tabular font-semibold">{fmt(tx.estimated_total)}</td>
+                      <td>
+                        {tx.status === 'failed' ? (
+                          <div className="flex flex-col gap-1">
+                            <span className="badge badge-habis">
+                              <AlertCircle size={12} aria-hidden="true" /> Gagal
+                            </span>
+                            {tx.error_reason && (
+                              <span className="text-xs text-kritis">{tx.error_reason}</span>
+                            )}
+                            <div className="flex gap-2 mt-1">
+                              <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleRetryItem(tx.id)}>
+                                Coba lagi
+                              </button>
+                              <button type="button" className="btn btn-sm text-kritis border border-kritis/40" onClick={() => handleDiscardItem(tx)}>
+                                Batalkan
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="badge badge-offline">Menunggu sinkron</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="flex justify-end gap-3">
+            <button type="button" onClick={() => setQueueModalOpen(false)} className="btn btn-secondary">
+              Tutup
+            </button>
+            <button
+              type="button"
+              onClick={handleManualSync}
+              disabled={!isOnline || queueItems.length === 0 || isSyncing}
+              className="btn btn-primary gap-2"
+            >
+              <RefreshCw size={15} className={isSyncing ? 'animate-spin' : ''} aria-hidden="true" />
+              {isSyncing ? 'Menyinkronkan…' : 'Sinkronkan Sekarang'}
+            </button>
+          </div>
+        </div>
       </Modal>
     </div>
   )
 }
 
-function ReceiptView({ tx, cart, onClose }) {
-  const handlePrint = () => window.print()
+function AddonModal({ line, addons, onClose, onSave }) {
+  const [selected, setSelected] = useState([])
+  useEffect(() => {
+    setSelected(line ? line.addons.map((a) => a.id) : [])
+  }, [line])
+  if (!line) return null
+  const toggle = (id) => setSelected((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]))
+  const chosen = addons.filter((a) => selected.includes(a.id))
+  const price = Number(line.product.selling_price) + chosen.reduce((s, a) => s + Number(a.selling_price), 0)
 
   return (
-    <div id="receipt-print" className="flex flex-col gap-3">
-      <div className="text-center border-b border-line pb-3">
-        <p className="font-display font-bold text-ink">Kopi Hari Ini</p>
-        <p className="text-ink-45 text-xs">{tx.invoice_no}</p>
-        <p className="text-ink-45 text-xs">{new Date().toLocaleString('id-ID')}</p>
-      </div>
-
-      <div className="flex flex-col gap-1">
-        {cart.map((item, i) => (
-          <div key={i} className="flex justify-between text-sm">
-            <span className="text-ink-70">{item.product?.name ?? item.product_name} ×{item.qty}</span>
-            <span className="tabular text-ink">{fmt((item.product?.selling_price ?? item.unit_price) * item.qty)}</span>
-          </div>
-        ))}
-      </div>
-
-      <div className="border-t border-line pt-2 flex flex-col gap-1 text-sm">
-        <div className="flex justify-between">
-          <span className="text-ink-70">Pajak (10%)</span>
-          <span className="tabular">{fmt(tx.tax_amount)}</span>
+    <Modal open={Boolean(line)} onClose={onClose} title={`Add-on untuk ${line.product.name}`} size="sm">
+      <div className="flex flex-col gap-3">
+        <p className="text-xs text-ink-70">Add-on berlaku untuk {line.qty} porsi pada baris ini dan memotong stok bahannya sendiri.</p>
+        <div className="flex flex-col gap-2">
+          {addons.map((a) => {
+            const st = stockStatus(a)
+            return (
+              <label key={a.id} className={`flex items-center gap-3 p-3 rounded-control border border-line ${st.blocked ? 'opacity-50' : 'cursor-pointer hover:bg-ground'}`}>
+                <input
+                  type="checkbox"
+                  className="w-4 h-4 accent-kopi"
+                  checked={selected.includes(a.id)}
+                  disabled={st.blocked}
+                  onChange={() => toggle(a.id)}
+                />
+                <span className="flex-1 text-sm font-medium text-ink">{a.name}</span>
+                {a.stock_status !== 'aman' && <span className={`badge ${st.cls}`}>{st.label}</span>}
+                <span className="text-sm tabular text-kopi font-semibold">+{fmt(a.selling_price)}</span>
+              </label>
+            )
+          })}
         </div>
-        <div className="flex justify-between font-bold text-base">
-          <span>Total</span>
-          <span className="tabular font-display">{fmt(tx.total)}</span>
+        <div className="flex justify-between text-sm border-t border-line pt-3">
+          <span className="text-ink-70">Harga per porsi</span>
+          <span className="font-bold tabular">{fmt(price)}</span>
         </div>
-        {tx.change_amount > 0 && (
-          <div className="flex justify-between text-laba font-semibold">
-            <span>Kembalian</span>
-            <span className="tabular">{fmt(tx.change_amount)}</span>
-          </div>
-        )}
+        <div className="flex gap-3">
+          <button type="button" onClick={onClose} className="btn btn-secondary flex-1">Batal</button>
+          <button type="button" onClick={() => onSave(line.key, chosen)} className="btn btn-primary flex-1">Simpan</button>
+        </div>
       </div>
-
-      <p className="text-center text-ink-45 text-xs border-t border-line pt-3">
-        Terima kasih telah berbelanja!
-      </p>
-
-      <div className="flex gap-3 mt-2">
-        <button onClick={onClose} className="btn btn-secondary flex-1">Tutup</button>
-        <button onClick={handlePrint} className="btn btn-primary flex-1 gap-2">
-          <Printer size={16} /> Cetak
-        </button>
-      </div>
-    </div>
+    </Modal>
   )
 }

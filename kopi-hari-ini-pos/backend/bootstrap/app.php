@@ -17,9 +17,14 @@ return Application::configure(basePath: dirname(__DIR__))
         health:      '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
+        // Di Vercel aplikasi berada di balik proxy: percayai header X-Forwarded-*
+        // agar URL https, host, dan IP pengguna (rate limit login) terbaca benar.
+        $middleware->trustProxies(at: '*');
+
         // Register alias for role-based access control
         $middleware->alias([
-            'role' => CheckRole::class,
+            'role'   => CheckRole::class,
+            'active' => \App\Http\Middleware\EnsureUserIsActive::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {

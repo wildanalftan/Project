@@ -22,9 +22,9 @@ class Restock extends Model
     {
         return [
             'qty'         => 'float',
-            'unit_cost'   => 'integer',
-            'cost_before' => 'integer',
-            'cost_after'  => 'integer',
+            'unit_cost'   => 'float',
+            'cost_before' => 'float',
+            'cost_after'  => 'float',
             'received_at' => 'datetime',
         ];
     }

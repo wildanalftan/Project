@@ -40,6 +40,14 @@ class OpnameController extends Controller
             'note'         => 'nullable|string|max:255',
         ]);
 
+        $openDraft = OpnameSession::where('status', 'draft')->first();
+        if ($openDraft) {
+            return response()->json([
+                'message'    => "Masih ada sesi opname #{$openDraft->id} berstatus draft. Selesaikan atau kunci sesi tersebut terlebih dahulu.",
+                'session_id' => $openDraft->id,
+            ], 422);
+        }
+
         $session = DB::transaction(function () use ($data, $request) {
             $session = OpnameSession::create([
                 'user_id'      => $request->user()->id,
@@ -48,7 +56,7 @@ class OpnameController extends Controller
             ]);
 
             // Snapshot all active products with current stock
-            $products = Product::where('is_active', true)->get();
+            $products = Product::bahan()->where('is_active', true)->get(); // hanya bahan yang memiliki stok fisik
             $items    = $products->map(fn($p) => [
                 'opname_session_id' => $session->id,
                 'product_id'        => $p->id,
@@ -60,7 +68,7 @@ class OpnameController extends Controller
             ]);
 
             OpnameItem::insert($items->toArray());
-            return $session;
+            return $session->fresh();
         });
 
         return response()->json([
@@ -138,16 +146,15 @@ class OpnameController extends Controller
                     ->lockForUpdate()
                     ->firstOrFail();
 
+                // Terapkan SELISIH (fisik - snapshot) ke stok terkini, sehingga penjualan
+                // yang terjadi setelah snapshot/hitung fisik tidak hilang.
                 $this->stock->applyOpnameAdjustment(
                     $product,
-                    (float) $item->physical_qty,
+                    (float) $item->difference,
                     $opname->id,
                     $request->user()->id,
                     $item->note
                 );
-
-                // Refresh system_qty snapshot in opname item
-                $item->update(['system_qty' => $item->physical_qty]);
             }
 
             $opname->update([

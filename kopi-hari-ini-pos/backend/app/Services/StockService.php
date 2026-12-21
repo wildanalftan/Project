@@ -2,16 +2,13 @@
 
 namespace App\Services;
 
+use Illuminate\Validation\ValidationException;
+
 use App\Models\Product;
 use App\Models\Restock;
 use App\Models\StockBatch;
 use App\Models\StockMovement;
 use App\Models\Transaction;
-use App\Models\TransactionItem;
-use App\Models\Setting;
-use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Validation\ValidationException;
 
 class StockService
 {
@@ -24,7 +21,7 @@ class StockService
     public function recordRestock(
         Product $product,
         float   $qty,
-        int     $unitCost,
+        float   $unitCost,
         ?string $supplier,
         ?string $note,
         int     $userId,
@@ -43,6 +40,8 @@ class StockService
         );
 
         // Create restock record
+        $unitCost = HppService::roundCost($unitCost);
+
         $restock = Restock::create([
             'product_id'  => $product->id,
             'user_id'     => $userId,
@@ -95,47 +94,39 @@ class StockService
     }
 
     /**
-     * Deduct stock for a sale. Returns [unit_cost, line_cogs] for a single product.
-     * Must be called inside a DB::transaction() with the product locked.
-     *
-     * @throws ValidationException if stock insufficient
+     * Kurangi stok satu BAHAN karena penjualan (dipanggil SaleService per baris menu/add-on).
+     * Mengembalikan nilai HPP (desimal) untuk qty tersebut. Aturan boleh/tidaknya menjual
+     * (stok bahan ≤ 0 diblokir; stok kurang diberi peringatan) ditegakkan di SaleService.
+     * Harus dipanggil di dalam DB::transaction() dengan baris bahan sudah dikunci.
      */
-    public function deductForSale(Product $product, float $qty, int $userId, Transaction $transaction): array
+    public function consumeIngredient(Product $ingredient, float $qty, int $userId, Transaction $transaction, string $note): float
     {
-        // Guard: stock cannot go negative via kasir
-        if ($product->stock_qty < $qty) {
-            throw ValidationException::withMessages([
-                'items' => ["Stok {$product->name} tidak mencukupi (tersisa {$product->stock_qty})."],
-            ]);
-        }
-
         $method     = $this->hpp->getMethod();
-        $costBefore = $product->current_cost;
-        $qtyBefore  = $product->stock_qty;
+        $costBefore = $ingredient->current_cost;
+        $qtyBefore  = $ingredient->stock_qty;
+        $newQty     = round($qtyBefore - $qty, 3);
+        if ($newQty < 0) {
+            // Pengaman terakhir: SaleService sudah memeriksa kecukupan stok sebelum memotong.
+            throw ValidationException::withMessages(['items' => ["Stok bahan {$ingredient->name} tidak cukup."]]);
+        }
 
         if ($method === 'fifo') {
-            $lineCogs = $this->hpp->consumeFifo($product, $qty);
-            $newQty   = $qtyBefore - $qty;
-            // Recalc current_cost from remaining batches
-            $newCost  = $this->hpp->recalcCurrentCostFromBatches($product);
-            $unitCost = $qty > 0 ? (int) round($lineCogs / $qty) : $costBefore;
+            $cogs    = $this->hpp->consumeFifo($ingredient, $qty);
+            $newCost = $this->hpp->recalcCurrentCostFromBatches($ingredient);
         } else {
-            // Weighted average: cost per unit stays same on sale
-            $unitCost = $costBefore;
-            $lineCogs = (int) round($qty * $unitCost);
-            $newQty   = $qtyBefore - $qty;
-            $newCost  = $costBefore; // does not change on sale under WA
+            // Rata-rata tertimbang: HPP tidak berubah saat penjualan. Batch tetap dikurangi
+            // agar sisa batch selalu = stok (konsisten bila metode diganti ke FIFO).
+            $this->hpp->consumeFifo($ingredient, $qty);
+            $cogs    = $qty * $costBefore;
+            $newCost = $costBefore;
         }
 
-        // Update product stock and cost
-        Product::where('id', $product->id)->update([
-            'stock_qty'    => $newQty,
-            'current_cost' => $newCost,
-        ]);
+        Product::where('id', $ingredient->id)->update(['stock_qty' => $newQty, 'current_cost' => $newCost]);
+        $ingredient->stock_qty    = $newQty;   // jaga model tetap mutakhir untuk baris berikutnya
+        $ingredient->current_cost = $newCost;
 
-        // Write stock movement
         StockMovement::create([
-            'product_id'     => $product->id,
+            'product_id'     => $ingredient->id,
             'user_id'        => $userId,
             'type'           => 'sale',
             'reference_type' => 'Transaction',
@@ -145,30 +136,49 @@ class StockService
             'qty_after'      => $newQty,
             'cost_before'    => $costBefore,
             'cost_after'     => $newCost,
-            'note'           => "Penjualan struk {$transaction->invoice_no}",
+            'note'           => mb_substr($note, 0, 255),
             'occurred_at'    => $transaction->occurred_at,
         ]);
 
-        return [$unitCost, $lineCogs];
+        return $cogs;
     }
 
     /**
-     * Apply opname adjustments for locked session.
+     * Apply opname adjustment for a locked session.
+     * $difference = physical_qty - system_qty (snapshot saat sesi dibuat).
+     * Selisih diterapkan ke stok TERKINI agar penjualan setelah snapshot tidak hilang,
+     * dan batch FIFO ikut disesuaikan supaya sisa batch = stok produk.
      * Must be called inside a DB::transaction() with product locked.
      */
     public function applyOpnameAdjustment(
         Product $product,
-        float   $physicalQty,
+        float   $difference,
         int     $sessionId,
         int     $userId,
         ?string $note
     ): void {
-        $qtyBefore  = $product->stock_qty;
-        $qtyChange  = $physicalQty - $qtyBefore;
+        $qtyBefore  = (float) $product->stock_qty;
+        // Stok bisa minus karena penjualan dengan bahan kurang; hasil opname tidak boleh minus.
+        $newQty     = round(max(0, $qtyBefore + $difference), 3);
+        $qtyChange  = $newQty - $qtyBefore;
         $costBefore = $product->current_cost;
 
+        // Sesuaikan batch FIFO
+        if ($qtyChange < 0) {
+            $this->hpp->consumeFifo($product, abs($qtyChange));
+        } elseif ($qtyChange > 0) {
+            StockBatch::create([
+                'product_id'    => $product->id,
+                'restock_id'    => null,
+                'qty_in'        => $qtyChange,
+                'qty_remaining' => $qtyChange,
+                'unit_cost'     => $costBefore,
+                'received_at'   => now(),
+            ]);
+        }
+
         Product::where('id', $product->id)->update([
-            'stock_qty' => $physicalQty,
+            'stock_qty' => $newQty,
             // HPP does not change on opname
         ]);
 
@@ -180,7 +190,7 @@ class StockService
             'reference_id'   => $sessionId,
             'qty_before'     => $qtyBefore,
             'qty_change'     => $qtyChange,
-            'qty_after'      => $physicalQty,
+            'qty_after'      => $newQty,
             'cost_before'    => $costBefore,
             'cost_after'     => $costBefore,
             'note'           => $note ?? 'Penyesuaian stock opname',
@@ -193,9 +203,10 @@ class StockService
      */
     public function getTotalInventoryValue(): int
     {
-        return (int) Product::where('is_active', true)
+        // Hanya bahan yang memiliki stok; stok minus tidak dihitung sebagai aset.
+        return (int) round(Product::bahan()->where('is_active', true)
             ->get()
-            ->sum(fn($p) => $p->stock_qty * $p->current_cost);
+            ->sum(fn($p) => max(0, $p->stock_qty) * $p->current_cost));
     }
 
     /**
@@ -205,11 +216,14 @@ class StockService
      */
     public function generateInvoiceNo(\Carbon\Carbon $occurredAt): string
     {
-        $prefix  = 'TRX-' . $occurredAt->format('md') . '-';
-        $lastNo  = Transaction::where('invoice_no', 'like', $prefix . '%')
+        $prefix = 'TRX-' . $occurredAt->format('md') . '-';
+        $latest = Transaction::where('invoice_no', 'like', $prefix . '%')
             ->lockForUpdate()
-            ->count();
+            ->orderByDesc('invoice_no')
+            ->value('invoice_no');
 
-        return $prefix . str_pad($lastNo + 1, 4, '0', STR_PAD_LEFT);
+        $nextSeq = $latest ? ((int) substr($latest, strlen($prefix))) + 1 : 1;
+
+        return $prefix . str_pad((string) $nextSeq, 4, '0', STR_PAD_LEFT);
     }
 }

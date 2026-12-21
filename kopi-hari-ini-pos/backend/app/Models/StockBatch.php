@@ -20,7 +20,7 @@ class StockBatch extends Model
         return [
             'qty_in'        => 'float',
             'qty_remaining' => 'float',
-            'unit_cost'     => 'integer',
+            'unit_cost'     => 'float',
             'received_at'   => 'datetime',
         ];
     }

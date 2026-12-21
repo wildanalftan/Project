@@ -31,6 +31,7 @@ class DatabaseSeeder extends Seeder
             RestockSeeder::class,
             TransactionSeeder::class,
             OperatingExpenseSeeder::class,
+            DemoRecipeSeeder::class, // ubah data demo ke model bahan + menu + resep
         ]);
     }
 }

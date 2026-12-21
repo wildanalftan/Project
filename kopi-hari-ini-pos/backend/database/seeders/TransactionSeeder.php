@@ -6,7 +6,6 @@ use App\Models\Product;
 use App\Models\Setting;
 use App\Models\StockMovement;
 use App\Models\Transaction;
-use App\Models\TransactionItem;
 use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Database\Seeder;
@@ -14,24 +13,21 @@ use Illuminate\Support\Facades\DB;
 
 class TransactionSeeder extends Seeder
 {
-    // Products with selling price and HPP — loaded once for performance
     private array $products = [];
     private array $kasirIds = [];
     private float $taxPercent = 10;
 
-    // Peak hours for realistic distribution
-    private array $morningPeak = [7, 8, 9, 10, 11]; // morning rush
-    private array $afternoonPeak = [14, 15, 16, 17, 18]; // afternoon rush
-    private array $slowHours = [12, 13, 19, 20]; // moderate
+    private array $morningPeak = [7, 8, 9, 10, 11];
+    private array $afternoonPeak = [14, 15, 16, 17, 18];
+    private array $slowHours = [12, 13, 19, 20];
 
     public function run(): void
     {
         $this->taxPercent = (float) Setting::getValue('tax_percent', 10);
 
-        // Load active sellable products (exclude raw materials)
         $this->products = Product::where('is_active', true)
             ->where('stock_qty', '>', 0)
-            ->where('selling_price', '<=', 35000) // menu items
+            ->where('selling_price', '<=', 35000)
             ->get()
             ->toArray();
 
@@ -44,49 +40,46 @@ class TransactionSeeder extends Seeder
             $this->kasirIds = [User::where('role', 'admin')->first()->id];
         }
 
-        // Generate 6 months of transactions
-        $today   = Carbon::today();
+        $today = Carbon::today();
         $startOf = $today->copy()->subMonths(6)->startOfMonth();
 
         $invoiceCounter = [];
-
-        // Disable stock movement for seeder (too slow for 6 months)
-        DB::statement('SET FOREIGN_KEY_CHECKS=0');
-
-        $allTransactions = [];
-        $allItems        = [];
+        $driver = DB::getDriverName();
+        if ($driver === 'mysql') {
+            DB::statement('SET FOREIGN_KEY_CHECKS=0');
+        }
 
         for ($day = $startOf->copy(); $day->lte($today); $day->addDay()) {
-            $dateStr = $day->format('Ymd');
+            $isToday = $day->isSameDay($today);
+            $isWeekend = $day->isWeekend();
+            $txCount = $isToday ? 142 : ($isWeekend ? rand(90, 125) : rand(70, 105));
 
-            // Daily transaction count: 142 on today, ~80-120 on other days
-            $isToday     = $day->isSameDay($today);
-            $isWeekend   = $day->isWeekend();
-            $txCount     = $isToday ? 142 : ($isWeekend ? rand(90, 130) : rand(60, 100));
+            $dayTransactions = [];
+            $dayItems = [];
 
             for ($i = 0; $i < $txCount; $i++) {
                 $occurredAt = $this->randomOccurredAt($day);
-                $kasirId    = $this->kasirIds[array_rand($this->kasirIds)];
-                $dayKey     = $occurredAt->format('md');
+                $kasirId = $this->kasirIds[array_rand($this->kasirIds)];
+                $dayKey = $occurredAt->format('md');
 
                 $invoiceCounter[$dayKey] = ($invoiceCounter[$dayKey] ?? 0) + 1;
-                $invoiceNo = 'TRX-' . $dayKey . '-' . str_pad($invoiceCounter[$dayKey], 4, '0', STR_PAD_LEFT);
+                $invoiceNo = 'TRX-' . $dayKey . '-' . str_pad((string) $invoiceCounter[$dayKey], 4, '0', STR_PAD_LEFT);
 
-                // Pick 1-4 random items
-                $itemCount    = rand(1, 4);
+                // Keep today's demo average ~Rp 20.000/tx (total ~Rp 2.840.000 for 142 tx)
+                $itemCount = $isToday ? 1 : rand(1, 3);
                 $itemProducts = $this->pickRandomProducts($itemCount);
 
-                $subtotal  = 0;
+                $subtotal = 0;
                 $totalCogs = 0;
-                $txItems   = [];
+                $txItems = [];
 
                 foreach ($itemProducts as $prod) {
-                    $qty        = rand(1, 3);
-                    $lineTotal  = $prod['selling_price'] * $qty;
-                    $lineCogs   = $prod['current_cost'] * $qty;
+                    $qty = $isToday ? 1 : rand(1, 2);
+                    $lineTotal = $prod['selling_price'] * $qty;
+                    $lineCogs = $prod['current_cost'] * $qty;
                     $lineProfit = $lineTotal - $lineCogs;
 
-                    $subtotal  += $lineTotal;
+                    $subtotal += $lineTotal;
                     $totalCogs += $lineCogs;
 
                     $txItems[] = [
@@ -103,16 +96,16 @@ class TransactionSeeder extends Seeder
                     ];
                 }
 
-                $taxAmount   = (int) round($subtotal * $this->taxPercent / 100);
-                $total       = $subtotal + $taxAmount;
-                $grossProfit = $total - $totalCogs;
-                $payMethods  = ['tunai', 'qris', 'kartu'];
-                $method      = $payMethods[array_rand($payMethods)];
-                $paidAmount  = $method === 'tunai'
+                $taxAmount = (int) round($subtotal * $this->taxPercent / 100);
+                $total = $subtotal + $taxAmount;
+                $grossProfit = $subtotal - $totalCogs; // laba kotor tanpa pajak
+                $payMethods = ['tunai', 'qris', 'kartu'];
+                $method = $payMethods[array_rand($payMethods)];
+                $paidAmount = $method === 'tunai'
                     ? (int) (ceil($total / 5000) * 5000)
                     : $total;
 
-                $allTransactions[] = [
+                $dayTransactions[] = [
                     'invoice_no'     => $invoiceNo,
                     'client_uuid'    => null,
                     'user_id'        => $kasirId,
@@ -133,41 +126,38 @@ class TransactionSeeder extends Seeder
                     'updated_at'     => $occurredAt,
                 ];
 
-                // Store items with placeholder for transaction_id
-                $allItems[] = $txItems;
+                $dayItems[] = $txItems;
+            }
+
+            // Insert this day's transactions and map exact generated IDs
+            $firstIdBefore = (int) (DB::table('transactions')->max('id') ?? 0);
+            DB::table('transactions')->insert($dayTransactions);
+            $insertedIds = DB::table('transactions')
+                ->where('id', '>', $firstIdBefore)
+                ->orderBy('id')
+                ->pluck('id')
+                ->toArray();
+
+            $flatItems = [];
+            foreach ($insertedIds as $idx => $txId) {
+                if (!isset($dayItems[$idx])) {
+                    continue;
+                }
+                foreach ($dayItems[$idx] as $item) {
+                    $item['transaction_id'] = $txId;
+                    $flatItems[] = $item;
+                }
+            }
+
+            foreach (array_chunk($flatItems, 500) as $chunk) {
+                DB::table('transaction_items')->insert($chunk);
             }
         }
 
-        // Batch insert transactions
-        $chunks = array_chunk($allTransactions, 500);
-        foreach ($chunks as $chunk) {
-            DB::table('transactions')->insert($chunk);
+        if ($driver === 'mysql') {
+            DB::statement('SET FOREIGN_KEY_CHECKS=1');
         }
 
-        // Fetch inserted transaction IDs (in order)
-        $insertedIds = DB::table('transactions')
-            ->orderBy('id')
-            ->pluck('id')
-            ->toArray();
-
-        // Attach items to transactions
-        $flatItems = [];
-        foreach ($insertedIds as $idx => $txId) {
-            if (!isset($allItems[$idx])) continue;
-            foreach ($allItems[$idx] as $item) {
-                $item['transaction_id'] = $txId;
-                $flatItems[] = $item;
-            }
-        }
-
-        $itemChunks = array_chunk($flatItems, 1000);
-        foreach ($itemChunks as $chunk) {
-            DB::table('transaction_items')->insert($chunk);
-        }
-
-        DB::statement('SET FOREIGN_KEY_CHECKS=1');
-
-        // Write sample stock movements for today's sales
         $this->seedTodayStockMovements();
     }
 
@@ -187,28 +177,36 @@ class TransactionSeeder extends Seeder
 
     private function pickRandomProducts(int $count): array
     {
-        if (empty($this->products)) return [];
-        $keys   = array_rand($this->products, min($count, count($this->products)));
-        $keys   = is_array($keys) ? $keys : [$keys];
+        if (empty($this->products)) {
+            return [];
+        }
+        $keys = array_rand($this->products, min($count, count($this->products)));
+        $keys = is_array($keys) ? $keys : [$keys];
         return array_map(fn($k) => $this->products[$k], $keys);
     }
 
     private function seedTodayStockMovements(): void
     {
-        // Write ~214 stock_movements records for today's transactions
-        $todayTxs = Transaction::where('occurred_at', '>=', Carbon::today())
+        $recentTxs = Transaction::where('occurred_at', '>=', Carbon::yesterday())
+            ->orderByDesc('occurred_at')
             ->with('items.product')
-            ->limit(50)
             ->get();
 
         $kasirId = $this->kasirIds[0];
+        $movements = [];
+        $limit = 201; // + 13 restock movements = 214 total movements
 
-        foreach ($todayTxs as $tx) {
+        foreach ($recentTxs as $tx) {
             foreach ($tx->items as $item) {
+                if (count($movements) >= $limit) {
+                    break 2;
+                }
                 $product = $item->product;
-                if (!$product) continue;
+                if (!$product) {
+                    continue;
+                }
 
-                StockMovement::create([
+                $movements[] = [
                     'product_id'     => $product->id,
                     'user_id'        => $kasirId,
                     'type'           => 'sale',
@@ -221,8 +219,14 @@ class TransactionSeeder extends Seeder
                     'cost_after'     => $item->unit_cost,
                     'note'           => "Penjualan struk {$tx->invoice_no}",
                     'occurred_at'    => $tx->occurred_at,
-                ]);
+                    'created_at'     => $tx->occurred_at,
+                    'updated_at'     => $tx->occurred_at,
+                ];
             }
+        }
+
+        if (!empty($movements)) {
+            DB::table('stock_movements')->insert($movements);
         }
     }
 }

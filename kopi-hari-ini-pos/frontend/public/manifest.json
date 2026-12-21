@@ -1,0 +1,17 @@
+{
+  "name": "Kopi Hari Ini POS",
+  "short_name": "Kopi POS",
+  "description": "Sistem Point of Sales dan HPP otomatis untuk kedai Kopi Hari Ini",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F7F4EF",
+  "theme_color": "#15120F",
+  "lang": "id",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
