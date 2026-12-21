@@ -60,7 +60,8 @@ class DashboardController extends Controller
         $format = $request->query('format', 'csv');
 
         $data     = $this->report->getProfitLoss($year, $month);
-        $filename = "laporan-laba-rugi-{$year}-{$month:02d}";
+        $monthPadded = str_pad((string) $month, 2, '0', STR_PAD_LEFT);
+        $filename = "laporan-laba-rugi-{$year}-{$monthPadded}";
 
         if ($format === 'csv') {
             return $this->exportCsv($data, $filename);
