@@ -2,6 +2,7 @@
 
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 return new class extends Migration
@@ -32,7 +33,8 @@ return new class extends Migration
             $table->index('category_id');
             $table->index('is_active');
             // FULLTEXT index only supported on MySQL — skip for SQLite test environments
-            if (config('database.default') === 'mysql') {
+            // dan TiDB Cloud (tidak mendukung FULLTEXT multi-kolom; index ini tidak dipakai query mana pun).
+            if (config('database.default') === 'mysql' && ! $this->isTiDb()) {
                 $table->fullText(['name', 'sku'], 'ft_products');
             }
         });
@@ -42,5 +44,12 @@ return new class extends Migration
     {
         Schema::dropIfExists('products');
         Schema::dropIfExists('categories');
+    }
+
+    private function isTiDb(): bool
+    {
+        $version = (string) DB::connection()->getPdo()->getAttribute(\PDO::ATTR_SERVER_VERSION);
+
+        return stripos($version, 'tidb') !== false;
     }
 };
