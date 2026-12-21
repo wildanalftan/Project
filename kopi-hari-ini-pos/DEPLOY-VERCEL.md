@@ -77,7 +77,7 @@ Di *Project → Settings → Environment Variables*, isi variabel dari `deploy/v
 | `APP_URL` | alamat Vercel Anda, mis. `https://kopi-hari-ini.vercel.app` |
 | `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD` | dari penyedia MySQL |
 
-Variabel lain (`APP_ENV`, `APP_DEBUG=false`, `LOG_CHANNEL=stderr`, `SESSION_DRIVER=cookie`, `CACHE_STORE=database`, `QUEUE_CONNECTION=sync`, `DB_TIMEZONE=+07:00`, `MYSQL_ATTR_SSL_CA`) sudah diset di image dan hanya perlu diisi bila ingin diubah. Setelah mengubah variabel, lakukan *Redeploy*.
+Variabel lain (`DB_CONNECTION=mysql`, `APP_ENV`, `APP_DEBUG=false`, `LOG_CHANNEL=stderr`, `SESSION_DRIVER=cookie`, `CACHE_STORE=database`, `QUEUE_CONNECTION=sync`, `DB_TIMEZONE=+07:00`, `MYSQL_ATTR_SSL_CA`) sudah diset di image dan hanya perlu diisi bila ingin diubah. Setelah mengubah variabel, lakukan *Redeploy*.
 
 ## 4. Cek setelah deploy
 
